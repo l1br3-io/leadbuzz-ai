@@ -1,6 +1,21 @@
 //! Core API library for leadbuzz.
 
 pub mod config;
+pub mod health;
+
+use axum::Router;
+use config::Config;
+
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub config: Config,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", axum::routing::get(health::check))
+        .with_state(state)
+}
 
 /// Returns the crate version compiled from `Cargo.toml`.
 pub fn version() -> &'static str {
