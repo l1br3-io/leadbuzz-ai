@@ -1,7 +1,9 @@
 use leadbuzz::config::{Config, LogFormat};
 use leadbuzz::db;
+use leadbuzz::jobs::{Handlers, Worker};
 use leadbuzz::{AppState, router};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -45,12 +47,38 @@ async fn main() {
 
     tracing::info!(addr = %bind_addr, env = env_name, "server listening");
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let worker = Worker::new(pool.clone(), Handlers::new());
+    let mut worker_shutdown = shutdown_rx.clone();
+    let worker_task = tokio::spawn(async move {
+        worker
+            .run(async move {
+                let _ = worker_shutdown.wait_for(|&stopping| stopping).await;
+            })
+            .await;
+    });
+
     let app = router(AppState { config, db: pool });
-    if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
-        eprintln!("server error: {err}");
+    let mut server_shutdown = shutdown_rx;
+    let server_result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = server_shutdown.wait_for(|&stopping| stopping).await;
+        })
+        .await;
+
+    if let Err(err) = server_result {
+        tracing::error!(error = %err, "server error");
+        let _ = worker_task.await;
+        std::process::exit(1);
+    }
+
+    if let Err(err) = worker_task.await {
+        tracing::error!(error = %err, "worker task failed");
         std::process::exit(1);
     }
 }
