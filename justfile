@@ -35,7 +35,7 @@ _run-rust-filter path:
     fi
     just quietly cargo test --manifest-path server/Cargo.toml "${cargo_args[@]}"
 
-check: fmt-check clippy test
+check: fmt-check clippy test size-check docs-check
 
 fmt path="":
     #!/usr/bin/env bash
@@ -81,3 +81,9 @@ test *args:
         echo "error: expected 0 or 1 path argument (or -- <cargo test args>)" >&2
         exit 2
     fi
+
+size-check:
+    just quietly scripts/size-check.sh
+
+docs-check:
+    just quietly node scripts/docs-check.mjs

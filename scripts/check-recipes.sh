@@ -182,4 +182,72 @@ for ignored in SPEC.md SPEC-foundation.md tasks tasks/foundation.md .env server/
 done
 pass ".gitignore ignores required paths"
 
+# 9. size-check and docs-check gates exist and pass silently via just check
+[[ -x "$repo_root/scripts/size-check.sh" ]] || fail "scripts/size-check.sh missing or not executable"
+[[ -f "$repo_root/scripts/file-size-allowlist.txt" ]] || fail "scripts/file-size-allowlist.txt missing"
+[[ -f "$repo_root/scripts/docs-check.mjs" ]] || fail "scripts/docs-check.mjs missing"
+
+size_out=$(just size-check 2>&1) || fail "just size-check failed:
+$size_out"
+assert_eq "$size_out" "" "just size-check must be silent on success"
+
+docs_out=$(just docs-check 2>&1) || fail "just docs-check failed:
+$docs_out"
+assert_eq "$docs_out" "" "just docs-check must be silent on success"
+pass "size-check and docs-check recipes silent on success"
+
+# 10. Throwaway tree tests for size-check
+size_tmp=$(mktemp -d)
+trap 'rm -rf "$tmp" "$size_tmp"' EXIT
+mkdir -p "$size_tmp/scripts" "$size_tmp/server/src"
+cp "$repo_root/scripts/size-check.sh" "$size_tmp/scripts/size-check.sh"
+cp "$repo_root/scripts/file-size-allowlist.txt" "$size_tmp/scripts/file-size-allowlist.txt"
+
+seq 1 3000 > "$size_tmp/server/src/at_cap.rs"
+"$size_tmp/scripts/size-check.sh" >/dev/null 2>&1 || fail "3,000-line file should pass size-check"
+
+seq 1 3001 > "$size_tmp/server/src/over_cap.rs"
+if over_out=$("$size_tmp/scripts/size-check.sh" 2>&1); then
+    fail "3,001-line unpinned file should fail size-check"
+fi
+assert_contains "$over_out" "server/src/over_cap.rs" "size-check names unpinned file"
+
+printf 'server/src/over_cap.rs 3001\n' > "$size_tmp/scripts/file-size-allowlist.txt"
+"$size_tmp/scripts/size-check.sh" >/dev/null 2>&1 || fail "3,001-line pinned file should pass size-check"
+
+seq 1 3002 > "$size_tmp/server/src/over_cap.rs"
+if grown_out=$("$size_tmp/scripts/size-check.sh" 2>&1); then
+    fail "3,002-line file exceeding its pin should fail size-check"
+fi
+assert_contains "$grown_out" "server/src/over_cap.rs" "size-check names file exceeding pin"
+
+seq 1 3000 > "$size_tmp/server/src/over_cap.rs"
+if stale_out=$("$size_tmp/scripts/size-check.sh" 2>&1); then
+    fail "allowlist entry at or below 3,000 lines should fail size-check"
+fi
+assert_contains "$stale_out" "server/src/over_cap.rs" "size-check names stale allowlist entry"
+pass "size-check cap, pin, growth, and stale-entry enforcement"
+
+# 11. Throwaway tree tests for docs-check
+docs_tmp=$(mktemp -d)
+trap 'rm -rf "$tmp" "$size_tmp" "$docs_tmp"' EXIT
+mkdir -p "$docs_tmp/scripts" "$docs_tmp/docs/guides" "$docs_tmp/images"
+cp "$repo_root/justfile" "$docs_tmp/justfile"
+cp "$repo_root/scripts/docs-check.mjs" "$docs_tmp/scripts/docs-check.mjs"
+
+printf '# leadbuzz\n\nSee [missing](docs/missing.md).\n' > "$docs_tmp/README.md"
+printf '# Guide\n\n![Logo](../images/logo.png)\n' > "$docs_tmp/docs/guides/intro.md"
+if broken_docs=$(cd "$docs_tmp" && just docs-check 2>&1); then
+    fail "docs-check should fail on broken README link"
+fi
+assert_contains "$broken_docs" "docs/missing.md" "docs-check names missing README link"
+assert_contains "$broken_docs" "../images/logo.png" "docs-check names missing image"
+
+printf 'ok\n' > "$docs_tmp/docs/target.md"
+printf 'png' > "$docs_tmp/images/logo.png"
+printf '# leadbuzz\n\nSee [target](docs/target.md).\n' > "$docs_tmp/README.md"
+printf '# Guide\n\nSee [target](../target.md#section) and [home](../../README.md).\n' > "$docs_tmp/docs/guides/intro.md"
+node "$docs_tmp/scripts/docs-check.mjs" >/dev/null 2>&1 || fail "docs-check should pass when all relative links resolve"
+pass "docs-check relative links and images"
+
 echo "all check-recipes tests passed"
