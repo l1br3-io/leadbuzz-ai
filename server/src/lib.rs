@@ -1,5 +1,7 @@
 //! Core API library for leadbuzz.
 
+pub mod config;
+
 /// Returns the crate version compiled from `Cargo.toml`.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
