@@ -148,6 +148,72 @@ dev:
     web_pid=$!
     wait -n "$api_pid" "$web_pid"
 
+e2e:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just build
+
+    scratch_db="leadbuzz_e2e_${$}_${RANDOM}"
+    server_log=$(mktemp)
+    server_pid=""
+    port=""
+    base_db_url="${DATABASE_URL:-postgres:///leadbuzz_dev?host=/var/run/postgresql}"
+    # Derive host/query suffix from DATABASE_URL when present so socket or TCP hosts match the host setup.
+    db_suffix=""
+    if [[ "$base_db_url" == *\?* ]]; then
+        db_suffix="?${base_db_url#*\?}"
+    elif [[ -d /var/run/postgresql ]]; then
+        db_suffix="?host=/var/run/postgresql"
+    fi
+    scratch_url="postgres:///${scratch_db}${db_suffix}"
+
+    cleanup() {
+        if [[ -n "$server_pid" ]]; then
+            kill "$server_pid" 2>/dev/null || true
+            wait "$server_pid" 2>/dev/null || true
+        fi
+        psql -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${scratch_db}\" WITH (FORCE)" >/dev/null 2>&1 || true
+        rm -f "$server_log"
+    }
+    trap cleanup EXIT INT TERM
+
+    psql -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${scratch_db}\"" >/dev/null
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+    bind_addr="127.0.0.1:${port}"
+
+    LEADBUZZ_DATABASE_URL="$scratch_url" \
+        LEADBUZZ_BIND_ADDR="$bind_addr" \
+        LEADBUZZ_ENV="production" \
+        LEADBUZZ_LOG_FORMAT="pretty" \
+        ./server/target/release/leadbuzz >"$server_log" 2>&1 &
+    server_pid=$!
+
+    ready=0
+    for _ in $(seq 1 100); do
+        if ! kill -0 "$server_pid" 2>/dev/null; then
+            echo "error: release binary exited before becoming healthy; log tail:" >&2
+            tail -n 40 "$server_log" >&2 || true
+            exit 1
+        fi
+        if curl -fsS "http://${bind_addr}/healthz" >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        sleep 0.1
+    done
+
+    if [[ "$ready" -ne 1 ]]; then
+        echo "error: release binary did not answer 200 on http://${bind_addr}/healthz; log tail:" >&2
+        tail -n 40 "$server_log" >&2 || true
+        exit 1
+    fi
+
+    if ! PLAYWRIGHT_BASE_URL="http://${bind_addr}" pnpm --dir web run e2e; then
+        echo "--- release binary log tail ---" >&2
+        tail -n 40 "$server_log" >&2 || true
+        exit 1
+    fi
+
 size-check:
     just quietly scripts/size-check.sh
 
