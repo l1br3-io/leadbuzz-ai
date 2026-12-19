@@ -1,0 +1,6 @@
+SPEC*.md
+tasks/
+target/
+node_modules/
+.env
+web/dist/
