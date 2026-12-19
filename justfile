@@ -116,6 +116,38 @@ test *args:
         exit 2
     fi
 
+build:
+    just quietly pnpm --dir web run build
+    touch web/dist/.gitkeep
+    just quietly cargo build --manifest-path server/Cargo.toml --release
+
+run:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin="server/target/release/leadbuzz"
+    if [[ ! -x "$bin" ]]; then
+        echo "error: $bin not found; run 'just build' first" >&2
+        exit 1
+    fi
+    exec "$bin"
+
+dev:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    api_pid=""
+    web_pid=""
+    cleanup() {
+        if [[ -n "$web_pid" ]]; then kill "$web_pid" 2>/dev/null || true; fi
+        if [[ -n "$api_pid" ]]; then kill "$api_pid" 2>/dev/null || true; fi
+        wait 2>/dev/null || true
+    }
+    trap cleanup EXIT INT TERM
+    cargo run --manifest-path server/Cargo.toml &
+    api_pid=$!
+    pnpm --dir web run dev &
+    web_pid=$!
+    wait -n "$api_pid" "$web_pid"
+
 size-check:
     just quietly scripts/size-check.sh
 
