@@ -1,20 +1,43 @@
 //! Core API library for leadbuzz.
 
 pub mod config;
+pub mod error;
 pub mod health;
 
 use axum::Router;
+use axum::http::{StatusCode, Uri};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
 use config::Config;
+use error::{AppError, request_id_middleware};
 
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub config: Config,
 }
 
+async fn api_not_found() -> AppError {
+    AppError::NotFound
+}
+
+async fn fallback(uri: Uri) -> Response {
+    let path = uri.path();
+    if path == "/api" || path.starts_with("/api/") {
+        AppError::NotFound.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
 pub fn router(state: AppState) -> Router {
+    let api = Router::new().fallback(api_not_found);
+
     Router::new()
         .route("/healthz", axum::routing::get(health::check))
+        .nest("/api", api)
+        .fallback(fallback)
         .with_state(state)
+        .layer(middleware::from_fn(request_id_middleware))
 }
 
 /// Returns the crate version compiled from `Cargo.toml`.
