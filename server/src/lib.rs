@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod health;
+pub mod jobs;
 
 use axum::Router;
 use axum::http::{StatusCode, Uri};
