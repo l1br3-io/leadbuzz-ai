@@ -1,0 +1,47 @@
+# leadbuzz
+
+leadbuzz is a mobile-first lead CRM for solo sellers in SEA and Europe that captures leads from ads, web forms, and events into one inbox and buzzes the seller in seconds. Sellers open a lead card, reply from their own WhatsApp through a pre-filled deep link, and track status and notes in one place. This repository currently ships the core service foundation: one Rust binary serving the JSON API, Postgres migrations, a background jobs worker, and an installable React PWA shell.
+
+> **Working name:** `leadbuzz` and the `LEADBUZZ_` configuration prefix are placeholders until final product naming and trademark checks are complete.
+
+## Prerequisites
+
+| Tool | Check | Notes |
+|---|---|---|
+| Rust 1.94+ (edition 2024) | `rustc --version && cargo --version` | Builds the server crate |
+| Node.js and pnpm 12+ | `node --version && pnpm --version` | Builds and tests the PWA |
+| `just` | `just --version` | Runs all build and gate recipes |
+| `sqlx-cli` 0.9+ | `cargo sqlx --version` | Offline query metadata and migrations |
+| PostgreSQL 18 (running locally) | `psql --version` | Local dev database and isolated test DBs |
+| Playwright Chromium (for `just e2e`) | `pnpm --dir web exec playwright --version` | One-time browser install: `pnpm --dir web exec playwright install chromium` |
+
+## Local Postgres setup
+
+Create a local superuser role matching your OS user and the development database so `#[sqlx::test]` can create and force-drop isolated per-test databases:
+
+```sh
+sudo -u postgres createuser --superuser "$USER" && createdb leadbuzz_dev
+psql -d leadbuzz_dev -tAc "select 1"
+```
+
+## Three commands to a running dev server
+
+```sh
+cp .env.example .env
+pnpm --dir web install --frozen-lockfile
+just dev
+```
+
+This starts the Rust API on `http://127.0.0.1:8080` and the Vite dev server on `http://127.0.0.1:5173` (proxying `/api` to `:8080`). Press `Ctrl-C` to stop both.
+
+To run the full test and lint gate on a fresh checkout, point `DATABASE_URL` at your local dev database first:
+
+```sh
+export DATABASE_URL="postgres:///leadbuzz_dev?host=/var/run/postgresql"
+just check
+```
+
+## Documentation
+
+- [Getting started](docs/getting-started.md): full local setup, `.env`, database, commands, and repository layout.
+- [Configuration](docs/configuration.md): every environment variable, default value, and validation rule.

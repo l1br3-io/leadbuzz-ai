@@ -136,17 +136,37 @@ dev:
     set -euo pipefail
     api_pid=""
     web_pid=""
+    stop_group() {
+        local pid="$1"
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    }
     cleanup() {
-        if [[ -n "$web_pid" ]]; then kill "$web_pid" 2>/dev/null || true; fi
-        if [[ -n "$api_pid" ]]; then kill "$api_pid" 2>/dev/null || true; fi
+        if [[ -n "$web_pid" ]]; then stop_group "$web_pid"; fi
+        if [[ -n "$api_pid" ]]; then stop_group "$api_pid"; fi
         wait 2>/dev/null || true
     }
-    trap cleanup EXIT INT TERM
-    cargo run --manifest-path server/Cargo.toml &
+    trap 'cleanup; exit 0' INT TERM
+    trap cleanup EXIT
+    setsid cargo run --manifest-path server/Cargo.toml &
     api_pid=$!
-    pnpm --dir web run dev &
+    setsid pnpm --dir web run dev &
     web_pid=$!
     wait -n "$api_pid" "$web_pid"
+
+migrate:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "${LEADBUZZ_DATABASE_URL:-}" && -f .env ]]; then
+        set -a
+        # shellcheck disable=SC1091
+        source .env
+        set +a
+    fi
+    if [[ -z "${LEADBUZZ_DATABASE_URL:-}" ]]; then
+        echo "error: LEADBUZZ_DATABASE_URL must be set (in the environment or .env)" >&2
+        exit 1
+    fi
+    just quietly sqlx migrate run --source server/migrations --database-url "$LEADBUZZ_DATABASE_URL"
 
 e2e:
     #!/usr/bin/env bash
