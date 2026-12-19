@@ -32,13 +32,13 @@ Chunks are the **only** source of tasks. If `SPEC.md` or the target module's `SP
 
 Before writing any code, work out what the task actually involves, then let the `Intent → skill mapping` in AGENTS.md decide which skills to load on top of `incremental-implementation` + `test-driven-development`.
 
-1. **Detect the stack.** Read `Cargo.toml` and the files the chunk lists to pin down what the task touches — plain Rust logic, GPUI / gpui-component Kit APIs, Wayland layer-shell, config parsing, or the PTY/terminal engine.
+1. **Detect the stack.** Read `server/Cargo.toml`, `web/package.json`, and the files the chunk lists to pin down what the task touches — plain Rust logic, axum / tower HTTP routes and middleware, sqlx / Postgres queries and migrations, background jobs, React / TypeScript UI, config parsing, or PWA assets.
 2. **Map the intent.** Consult the `Intent → skill mapping` in AGENTS.md and load every skill the task's intent matches. For this repo that means:
    - Rust code / review → `rust-best-practices` (load for every Rust task)
    - New module boundary or public interface → `api-and-interface-design`
    - Untrusted input, auth, secrets, config → `security-and-hardening`
    - Performance-sensitive path or suspected regression → `performance-optimization`
-3. **Verify unfamiliar APIs.** When the task calls a GPUI / Kit API you'd otherwise write from memory, ground it in official docs (`source-driven-development`) rather than trusting training data.
+3. **Verify unfamiliar APIs.** When the task calls an axum, sqlx, tower, React, or TypeScript API you'd otherwise write from memory, ground it in official docs (`source-driven-development`) rather than trusting training data.
 
 The mapping — not this file — is the authority on which skill governs an intent. If the task matches an entry listed there, load it.
 
@@ -49,10 +49,10 @@ The mapping — not this file — is the authority on which skill governs an int
 3. Discover the task's tech stack and consult the `Intent → skill mapping` in AGENTS.md, loading every skill the task's intent matches (see "Tech-stack discovery → skill mapping").
 4. Write a failing test for the expected behavior (RED).
 5. Implement the minimum code to pass the test (GREEN).
-6. If the task changed Rust source and the edit needs it, format what it touched: `just fmt <path>` on each file it changed (a directory covers every `.rs` under it). Then run the tests of what the task touched: `just test <path>` on each module the task changed, and nothing wider.
+6. If the task changed Rust or frontend source and the edit needs it, format what it touched: `just fmt <path>` on each file it changed. Then run the tests of what the task touched: `just test <path>` on each module the task changed, and nothing wider.
 7. Run the build to verify compilation.
 8. Commit with a descriptive message.
-9. Mark the task complete in the chunk, in `tasks/todo.md`, and in `SPEC.md`'s status table; stop. When the task makes the chunk's last commit, run `just fmt` once if the module changed Rust source (the whole workspace, `cargo fmt --all`; anything it reformats gets its own formatting commit), then `just check` once before the chunk is marked complete: the full format and the full gate belong to the module, not to a task.
+9. Mark the task complete in the chunk, in `tasks/todo.md`, and in `SPEC.md`'s status table; stop. When the task makes the chunk's last commit, run `just fmt` once if the module changed Rust or frontend source (the whole workspace; anything it reformats gets its own formatting commit), then `just check` once before the chunk is marked complete: the full format and the full gate belong to the module, not to a task.
 
 ## Autonomous: one whole module (`/build auto`, `/build auto <module-id>`)
 
@@ -62,7 +62,7 @@ Use this once a module's spec is approved and its chunk written, to collapse pla
 2. **Enforce build order.** If the module has pending dependencies, stop and name them.
 3. **Establish a clean baseline.** Run `git status --porcelain`. If there are uncommitted changes outside the expected working artifacts (`SPEC*.md`, `tasks/`), stop and ask the user to commit, stash, or confirm. Autonomous per-task commits must not absorb unrelated local work.
 4. **Announce the run, then start immediately.** State the module and list its chunk's tasks once so the run is visible in the transcript, then begin the task loop without waiting for approval. The stop-conditions in step 6 are the only thing that may interrupt the run.
-5. **Task loop — repeat until the chunk has no pending tasks left.** Pick the next unchecked task in the chunk and run the full single-task procedure on it (discover stack → map skills → RED → GREEN → the changed Rust formatted when it needs it → the task's tests → build → commit → mark complete in the chunk, `tasks/todo.md`, and `SPEC.md`'s status table). After each commit, re-read the chunk to find the next unchecked task and **immediately continue** — do not stop between tasks, do not ask for approval, do not summarize early. Stage only the files that task touched plus its status updates — never `git add -A` blindly — one commit per task so any point is a clean rollback. The loop ends only when the chunk is exhausted or a stop-condition in step 6 fires. After the loop's last commit, step 9's closing checkpoint runs for the whole chunk: `just fmt` when the module changed Rust source, then `just check` once; a red gate stops the run before the summary.
+5. **Task loop — repeat until the chunk has no pending tasks left.** Pick the next unchecked task in the chunk and run the full single-task procedure on it (discover stack → map skills → RED → GREEN → the changed source formatted when it needs it → the task's tests → build → commit → mark complete in the chunk, `tasks/todo.md`, and `SPEC.md`'s status table). After each commit, re-read the chunk to find the next unchecked task and **immediately continue** — do not stop between tasks, do not ask for approval, do not summarize early. Stage only the files that task touched plus its status updates — never `git add -A` blindly — one commit per task so any point is a clean rollback. The loop ends only when the chunk is exhausted or a stop-condition in step 6 fires. After the loop's last commit, step 9's closing checkpoint runs for the whole chunk: `just fmt` when the module changed Rust or frontend source, then `just check` once; a red gate stops the run before the summary.
 6. **Stop and ask the user** (do not push through) when:
    - a test can't be made to pass or the build breaks without an obvious fix → follow `debugging-and-error-recovery`
    - the spec is ambiguous, or a task needs a decision the spec doesn't cover
