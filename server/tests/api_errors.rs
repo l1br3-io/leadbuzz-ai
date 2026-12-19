@@ -16,6 +16,9 @@ fn test_state() -> AppState {
             env: Env::Development,
             log_format: LogFormat::Pretty,
         },
+        db: sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .expect("build lazy pool"),
     }
 }
 

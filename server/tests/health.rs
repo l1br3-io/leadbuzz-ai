@@ -7,17 +7,28 @@ use axum::http::{Method, Request, StatusCode};
 use leadbuzz::config::{Config, Env, LogFormat};
 use leadbuzz::health::Health;
 use leadbuzz::{AppState, router};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
-fn test_state() -> AppState {
+fn test_state(db: PgPool) -> AppState {
     AppState {
         config: Config {
-            database_url: "postgres:///leadbuzz_dev".to_owned(),
+            database_url: "postgres:///leadbuzz_test".to_owned(),
             bind_addr: "127.0.0.1:0".parse().expect("valid socket addr"),
             env: Env::Development,
             log_format: LogFormat::Pretty,
         },
+        db,
     }
+}
+
+fn unreachable_pool() -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(500))
+        .connect_lazy("postgres://127.0.0.1:1/leadbuzz_unreachable")
+        .expect("build lazy pool")
 }
 
 fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
@@ -31,9 +42,23 @@ fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-#[tokio::test]
-async fn get_healthz_returns_200_ok_json() {
-    let app = router(test_state());
+fn test_database_url() -> String {
+    if let Ok(url) = std::env::var("DATABASE_URL")
+        && !url.is_empty()
+    {
+        return url;
+    }
+    if let Ok(url) = std::env::var("LEADBUZZ_DATABASE_URL")
+        && !url.is_empty()
+    {
+        return url;
+    }
+    "postgres:///leadbuzz_dev?host=/var/run/postgresql".to_owned()
+}
+
+#[sqlx::test]
+async fn get_healthz_returns_200_ok_json(pool: PgPool) {
+    let app = router(test_state(pool));
 
     let response = app
         .oneshot(
@@ -68,9 +93,9 @@ async fn get_healthz_returns_200_ok_json() {
     assert_eq!(parsed.status, "ok");
 }
 
-#[tokio::test]
-async fn post_healthz_returns_405() {
-    let app = router(test_state());
+#[sqlx::test]
+async fn post_healthz_returns_405(pool: PgPool) {
+    let app = router(test_state(pool));
 
     let response = app
         .oneshot(
@@ -84,6 +109,39 @@ async fn post_healthz_returns_405() {
         .expect("router response");
 
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn get_healthz_returns_503_when_database_unreachable_within_timeout() {
+    let app = router(test_state(unreachable_pool()));
+    let started = Instant::now();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("router response");
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "health check exceeded 2s timeout budget: {:?}",
+        started.elapsed()
+    );
+
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read body");
+    let raw = String::from_utf8(bytes.to_vec()).expect("utf8 body");
+    assert_eq!(raw, r#"{"status":"error"}"#);
+
+    let parsed: Health = serde_json::from_str(&raw).expect("deserialize Health");
+    assert_eq!(parsed.status, "error");
 }
 
 #[test]
@@ -115,10 +173,11 @@ async fn binary_logs_listen_addr_and_exits_zero_on_sigterm() {
         probe.local_addr().expect("local addr").port()
     };
     let bind_addr = format!("127.0.0.1:{port}");
+    let db_url = test_database_url();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_leadbuzz"))
         .current_dir(&workdir)
-        .env("LEADBUZZ_DATABASE_URL", "postgres:///leadbuzz_dev")
+        .env("LEADBUZZ_DATABASE_URL", &db_url)
         .env("LEADBUZZ_BIND_ADDR", &bind_addr)
         .env("LEADBUZZ_ENV", "development")
         .env("LEADBUZZ_LOG_FORMAT", "json")
@@ -179,9 +238,13 @@ async fn binary_logs_listen_addr_and_exits_zero_on_sigterm() {
         logs.contains(&bind_addr),
         "expected logs to name listen addr {bind_addr}, got: {logs}"
     );
+    assert!(
+        logs.contains("database migrations applied"),
+        "expected logs to report migrations applied, got: {logs}"
+    );
 }
 
-// Minimal raw TCP HTTP/1.1 GET helper so Task 6 needs no extra HTTP client crate.
+// Minimal raw TCP HTTP/1.1 GET helper so tests need no extra HTTP client crate.
 async fn reqwest_lite_get(addr: &str, path: &str) -> std::io::Result<(u16, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(addr).await?;

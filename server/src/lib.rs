@@ -1,6 +1,7 @@
 //! Core API library for leadbuzz.
 
 pub mod config;
+pub mod db;
 pub mod error;
 pub mod health;
 
@@ -10,10 +11,12 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use config::Config;
 use error::{AppError, request_id_middleware};
+use sqlx::PgPool;
 
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub config: Config,
+    pub db: PgPool,
 }
 
 async fn api_not_found() -> AppError {
