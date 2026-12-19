@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // The built-in rustfmt formatter runs `rustfmt` without the crate's
+  // edition, so it formats in rustfmt's 2015 default style and writes bytes
+  // that `just fmt-check` rejects. Rust formatting goes through
+  // `just fmt <path>`, which reads the edition from the crate's manifest.
+  "formatter": {
+    "rustfmt": {
+      "disabled": true,
+    },
+  },
+}
