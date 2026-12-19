@@ -68,10 +68,19 @@ trap 'rm -rf "$tmp"' EXIT
 
 cp "$repo_root/justfile" "$tmp/justfile"
 cp -r "$repo_root/scripts" "$tmp/scripts"
+cp -r "$repo_root/docs" "$tmp/docs"
+ln -s "$repo_root/web" "$tmp/web"
 mkdir -p "$tmp/server/src/leads" "$tmp/server/tests"
 cp "$repo_root/server/Cargo.toml" "$tmp/server/Cargo.toml"
+cp "$repo_root/server/Cargo.lock" "$tmp/server/Cargo.lock"
+[[ -d "$repo_root/server/.sqlx" ]] && cp -r "$repo_root/server/.sqlx" "$tmp/server/.sqlx"
+[[ -d "$repo_root/server/migrations" ]] && cp -r "$repo_root/server/migrations" "$tmp/server/migrations"
 [[ -f "$repo_root/server/clippy.toml" ]] && cp "$repo_root/server/clippy.toml" "$tmp/server/clippy.toml"
-cp "$repo_root/server/src/lib.rs" "$tmp/server/src/lib.rs"
+for f in "$repo_root/server/src/"*.rs; do
+    base=$(basename "$f")
+    [[ "$base" == "jobs.rs" || "$base" == "main.rs" ]] && continue
+    cp "$f" "$tmp/server/src/$base"
+done
 
 cat > "$tmp/server/src/jobs.rs" <<'EOF'
 #[cfg(test)]
@@ -105,22 +114,22 @@ cat >> "$tmp/server/src/lib.rs" <<'EOF'
 #[cfg(test)]
 mod jobs_stub {}
 EOF
-# Actually declare jobs and leads under cfg(test) in the copy
+# Actually declare leads under cfg(test) in the copy (jobs is already declared in lib.rs)
 python3 - "$tmp/server/src/lib.rs" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p).read()
-s = s.replace("mod jobs_stub {}", "mod jobs;\nmod leads;")
+s = s.replace("mod jobs_stub {}", "mod leads;")
 open(p, "w").write(s)
 PY
 
 (
     cd "$tmp"
-    just test server/src/jobs.rs >/dev/null 2>&1 || fail "throwaway just test server/src/jobs.rs failed"
-    just test server/src/leads/mod.rs >/dev/null 2>&1 || fail "throwaway just test server/src/leads/mod.rs failed"
-    just test server/src/leads >/dev/null 2>&1 || fail "throwaway just test server/src/leads failed"
-    just test server/tests/health.rs >/dev/null 2>&1 || fail "throwaway just test server/tests/health.rs failed"
-    just test server/tests >/dev/null 2>&1 || fail "throwaway just test server/tests failed"
+    just test server/src/jobs.rs || fail "throwaway just test server/src/jobs.rs failed"
+    just test server/src/leads/mod.rs || fail "throwaway just test server/src/leads/mod.rs failed"
+    just test server/src/leads || fail "throwaway just test server/src/leads failed"
+    just test server/tests/health.rs || fail "throwaway just test server/tests/health.rs failed"
+    just test server/tests || fail "throwaway just test server/tests failed"
 
     if missing_int=$(just test server/tests/nope.rs 2>&1); then
         fail "throwaway just test server/tests/nope.rs should have failed"
@@ -164,20 +173,34 @@ fi
 assert_contains "$test_fail_out" "boom from deliberate failure" "test failure output is printed on failure"
 pass "just check prints captured output on test failure"
 
-# 7. just fmt <path> formats a single .rs file and a directory of .rs files
+# 7. just fmt <path> formats a single .rs file, a directory of .rs files, and a web/ file
 printf 'fn   ugly( a:i32 )->i32{return a}\n' > "$tmp/server/src/ugly.rs"
 mkdir -p "$tmp/server/src/ugly_dir"
 printf 'fn   ugly_dir_fn( a:i32 )->i32{return a}\n' > "$tmp/server/src/ugly_dir/a.rs"
+printf 'export const   ugly=(x:number)=>{return x+1}\n' > "$tmp/web/src/ugly_fmt.ts"
 (
     cd "$tmp"
     just fmt server/src/ugly.rs
     just fmt server/src/ugly_dir
+    just fmt web/src/ugly_fmt.ts
+    rm -f "$tmp/web/src/ugly_fmt.ts"
     just fmt-check
 )
-pass "just fmt <path> formats file and directory"
+pass "just fmt <path> formats Rust file/dir and web/ file"
+
+# 7b. just test web/<path> runs only that file and fails on missing path
+web_test_out=$(just test web/src/app/App.test.tsx 2>&1) || fail "just test web/src/app/App.test.tsx failed:
+$web_test_out"
+assert_eq "$web_test_out" "" "just test web/src/app/App.test.tsx must be silent on success"
+
+if web_missing_out=$(just test web/src/app/does_not_exist.test.tsx 2>&1); then
+    fail "just test web/src/app/does_not_exist.test.tsx should have failed"
+fi
+assert_contains "$web_missing_out" "web/src/app/does_not_exist.test.tsx" "missing web test names path"
+pass "just test web/<path> single-file and missing-path checks"
 
 # 8. .gitignore checks
-for ignored in SPEC.md SPEC-foundation.md tasks tasks/foundation.md .env server/target web/dist/index.html; do
+for ignored in SPEC.md SPEC-foundation.md tasks tasks/foundation.md .env server/target web/node_modules web/dist/index.html; do
     git check-ignore -q "$ignored" || fail ".gitignore must ignore '$ignored'"
 done
 pass ".gitignore ignores required paths"

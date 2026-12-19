@@ -35,6 +35,21 @@ _run-rust-filter path:
     fi
     just quietly cargo test --manifest-path server/Cargo.toml "${cargo_args[@]}"
 
+[private]
+_run-web-filter path:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rel="${1#web/}"
+    if [[ "$rel" != *.ts && "$rel" != *.tsx && "$rel" != *.js && "$rel" != *.jsx ]]; then
+        echo "error: '$1' is not a frontend test file" >&2
+        exit 1
+    fi
+    if [[ ! -f "web/$rel" ]]; then
+        echo "error: test file '$1' does not exist" >&2
+        exit 1
+    fi
+    just quietly pnpm --dir web exec vitest run "$rel"
+
 check: fmt-check clippy test size-check docs-check
 
 fmt path="":
@@ -43,8 +58,21 @@ fmt path="":
     path="$1"
     if [[ -z "$path" ]]; then
         just quietly cargo fmt --manifest-path server/Cargo.toml --all
+        just quietly pnpm --dir web run format
     elif [[ -f "$path" && "$path" == *.rs ]]; then
         just quietly rustfmt --edition 2024 "$path"
+    elif [[ "$path" == "web" || "$path" == "web/"* ]]; then
+        rel="${path#web}"
+        rel="${rel#/}"
+        if [[ -n "$rel" ]]; then
+            if [[ ! -e "web/$rel" ]]; then
+                echo "error: cannot format '$path' (path does not exist)" >&2
+                exit 1
+            fi
+            just quietly pnpm --dir web exec biome format --write "$rel"
+        else
+            just quietly pnpm --dir web run format
+        fi
     elif [[ -d "$path" ]]; then
         just quietly bash -euo pipefail -c '
             found=0
@@ -58,23 +86,29 @@ fmt path="":
             fi
         ' _ "$path"
     else
-        echo "error: cannot format '$path' (not a .rs file or directory)" >&2
+        echo "error: cannot format '$path' (not a .rs file, web/ path, or directory)" >&2
         exit 1
     fi
 
 fmt-check:
     just quietly cargo fmt --manifest-path server/Cargo.toml --all -- --check
+    just quietly pnpm --dir web run format:check
 
 clippy:
     just quietly cargo clippy --manifest-path server/Cargo.toml --all-targets --all-features -- -D warnings
+    just quietly pnpm --dir web run typecheck
+    just quietly pnpm --dir web run lint
 
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ $# -eq 0 ]]; then
         just quietly cargo test --manifest-path server/Cargo.toml
+        just quietly pnpm --dir web test
     elif [[ "$1" == "--" ]]; then
         just quietly cargo test --manifest-path server/Cargo.toml "$@"
+    elif [[ $# -eq 1 && "$1" == web/* ]]; then
+        just _run-web-filter "$1"
     elif [[ $# -eq 1 ]]; then
         just _run-rust-filter "$1"
     else

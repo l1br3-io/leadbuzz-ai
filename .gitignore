@@ -2,5 +2,7 @@ SPEC*.md
 tasks/
 target/
 node_modules/
+web/node_modules/
 .env
-web/dist/
+web/dist/*
+!web/dist/.gitkeep
