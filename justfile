@@ -50,7 +50,7 @@ _run-web-filter path:
     fi
     just quietly pnpm --dir web exec vitest run "$rel"
 
-check: fmt-check clippy test size-check docs-check
+check: fmt-check clippy test size-check docs-check types-check
 
 fmt path="":
     #!/usr/bin/env bash
@@ -219,3 +219,23 @@ size-check:
 
 docs-check:
     just quietly node scripts/docs-check.mjs
+
+types:
+    just quietly cargo test --manifest-path server/Cargo.toml --lib export_typescript_bindings -- --ignored
+
+[private]
+types-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just types
+    if ! git diff --quiet -- web/src/api/types; then
+        echo "error: generated TypeScript types are out of date; run 'just types' and commit:" >&2
+        git diff --name-only -- web/src/api/types | sed 's/^/  /' >&2
+        exit 1
+    fi
+    untracked=$(git ls-files --others --exclude-standard -- web/src/api/types)
+    if [[ -n "$untracked" ]]; then
+        echo "error: untracked generated TypeScript types; run 'just types' and commit:" >&2
+        printf '  %s\n' "$untracked" >&2
+        exit 1
+    fi
