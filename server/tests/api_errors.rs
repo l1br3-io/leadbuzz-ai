@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::IntoResponse;
@@ -159,4 +161,113 @@ async fn app_error_variants_map_to_expected_status_code_and_safe_message() {
             assert_eq!(message, "phone must be E.164");
         }
     }
+}
+
+async fn respond_with(error: AppError, request_id: &str) -> axum::response::Response {
+    let id = request_id.to_owned();
+    with_request_id(id, async move { error.into_response() }).await
+}
+
+#[tokio::test]
+async fn unauthorized_answers_401_in_the_envelope_with_the_request_id() {
+    let response = respond_with(AppError::Unauthorized, "req-401").await;
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = read_json(response).await;
+    assert_eq!(
+        body,
+        json!({
+            "error": {
+                "code": "unauthorized",
+                "message": "sign in required",
+                "request_id": "req-401",
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn forbidden_answers_403_in_the_envelope_with_the_request_id() {
+    let response = respond_with(AppError::Forbidden, "req-403").await;
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = read_json(response).await;
+    assert_eq!(
+        body,
+        json!({
+            "error": {
+                "code": "forbidden",
+                "message": "request not allowed",
+                "request_id": "req-403",
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn too_many_requests_answers_429_rate_limited_with_retry_after_in_seconds() {
+    let response = respond_with(
+        AppError::TooManyRequests {
+            retry_after: Duration::from_secs(42),
+        },
+        "req-429",
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("42")
+    );
+    let body = read_json(response).await;
+    assert_eq!(
+        body,
+        json!({
+            "error": {
+                "code": "rate_limited",
+                "message": "too many requests",
+                "request_id": "req-429",
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_sub_second_retry_after_rounds_up_to_one_second() {
+    let response = respond_with(
+        AppError::TooManyRequests {
+            retry_after: Duration::from_millis(400),
+        },
+        "req-429-short",
+    )
+    .await;
+
+    assert_eq!(
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+}
+
+#[tokio::test]
+async fn unavailable_answers_503_in_the_envelope_with_the_request_id() {
+    let response = respond_with(AppError::Unavailable, "req-503").await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = read_json(response).await;
+    assert_eq!(
+        body,
+        json!({
+            "error": {
+                "code": "unavailable",
+                "message": "service unavailable",
+                "request_id": "req-503",
+            }
+        })
+    );
 }
