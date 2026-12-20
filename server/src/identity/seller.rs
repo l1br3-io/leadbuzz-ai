@@ -1,17 +1,24 @@
 //! The sellers table: who every row in the app belongs to.
 
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgConnection, PgPool};
 use ts_rs::TS;
 use uuid::Uuid;
 
 use super::auth::CurrentSeller;
-use super::session::{self, Session};
+use super::session::{self, Session, SignedOut};
 use crate::AppError;
 use crate::AppState;
+
+/// The most characters a seller's name may have.
+const NAME_MAX_CHARS: usize = 80;
+
+const NO_NAME: &str = "send a JSON body with a name";
+const BAD_NAME: &str = "a name has 1 to 80 characters";
 
 /// A seller: one person signed in, the owner of every row they create.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow, TS)]
@@ -179,4 +186,68 @@ pub(super) async fn me(
 ) -> Result<Json<Seller>, AppError> {
     session::touch(&state.db, session.id).await?;
     Ok(Json(seller))
+}
+
+/// What `PATCH /api/me` is sent: the name to change to.
+#[derive(Debug, Deserialize, TS)]
+#[ts(export_to = "NameChange.ts")]
+pub struct NameChange {
+    pub name: String,
+}
+
+/// The name trimmed, or 422 when what is left is not one to `NAME_MAX_CHARS`
+/// characters.
+pub fn normalize_name(raw: &str) -> Result<String, AppError> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > NAME_MAX_CHARS {
+        return Err(AppError::Validation(BAD_NAME.to_owned()));
+    }
+    Ok(name.to_owned())
+}
+
+/// Changes the seller's name, and returns the seller as it is now. A seller
+/// that does not exist is [`AppError::NotFound`].
+pub async fn set_name(db: &PgPool, id: Uuid, name: &str) -> Result<Seller, AppError> {
+    sqlx::query_as!(
+        Seller,
+        "UPDATE sellers SET name = $1, updated_at = now()
+         WHERE id = $2
+         RETURNING id, email, name, google_sub, created_at, updated_at",
+        name,
+        id,
+    )
+    .fetch_one(db)
+    .await
+    .map_err(AppError::from)
+}
+
+/// Deletes the seller's row. Every row that references it goes with it, by
+/// the cascades, in the same statement.
+pub async fn delete(db: &PgPool, id: Uuid) -> Result<(), AppError> {
+    sqlx::query!("DELETE FROM sellers WHERE id = $1", id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Handles `PATCH /api/me`: the signed-in seller's name changes.
+pub(super) async fn rename(
+    State(state): State<AppState>,
+    CurrentSeller(seller): CurrentSeller,
+    payload: Result<Json<NameChange>, JsonRejection>,
+) -> Result<Json<Seller>, AppError> {
+    let Json(change) = payload.map_err(|_| AppError::Validation(NO_NAME.to_owned()))?;
+    let name = normalize_name(&change.name)?;
+
+    Ok(Json(set_name(&state.db, seller.id, &name).await?))
+}
+
+/// Handles `DELETE /api/me`: the signed-in seller's account goes, with every
+/// row that references it, and with it the session that asked.
+pub(super) async fn delete_account(
+    State(state): State<AppState>,
+    CurrentSeller(seller): CurrentSeller,
+) -> Result<SignedOut, AppError> {
+    delete(&state.db, seller.id).await?;
+    Ok(SignedOut::new(session::secure(&state.config)))
 }

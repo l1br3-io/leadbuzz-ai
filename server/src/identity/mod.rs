@@ -59,12 +59,18 @@ impl Services {
 }
 
 /// The module's routes, as the `/api` router mounts them: `/me`, the
-/// signed-in seller; `/auth/logout`; `/auth/magic-link` with its `/verify`,
-/// which ask for a sign-in link and use it; and `/auth/config` with
-/// `/auth/google`, which tell whether Google is on and sign in with it.
+/// signed-in seller, read, renamed, and deleted; `/auth/logout`;
+/// `/auth/magic-link` with its `/verify`, which ask for a sign-in link and
+/// use it; and `/auth/config` with `/auth/google`, which tell whether Google
+/// is on and sign in with it.
 pub fn routes(services: Services) -> Router<AppState> {
     Router::new()
-        .route("/me", get(seller::me))
+        .route(
+            "/me",
+            get(seller::me)
+                .patch(seller::rename)
+                .delete(seller::delete_account),
+        )
         .route("/auth/config", get(google::config))
         .route("/auth/logout", post(session::logout))
         .route("/auth/magic-link", post(magic_link::request))

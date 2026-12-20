@@ -39,7 +39,7 @@ use super::magic_link::{
 };
 use super::mailer::{LogMailer, Mailer, ResendMailer};
 use super::rate_limit::{FakeClock, RateLimiter};
-use super::seller::{self, Seller};
+use super::seller::{self, NameChange, Seller};
 use super::session::{self, Session, cleared_cookie, cookie, token_from};
 use crate::AppError;
 use crate::config::Env;
@@ -581,6 +581,7 @@ fn exported_types() -> Vec<(&'static str, fn(&Config) -> Result<(), ts_rs::Expor
         ("VerifyLink", VerifyLink::export),
         ("LinkUsed", LinkUsed::export),
         ("AuthConfig", AuthConfig::export),
+        ("NameChange", NameChange::export),
     ]
 }
 

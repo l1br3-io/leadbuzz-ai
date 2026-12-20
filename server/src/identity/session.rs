@@ -152,11 +152,19 @@ pub(super) async fn logout(
     session: Extension<Session>,
 ) -> Result<SignedOut, AppError> {
     end(&state.db, session.id).await?;
-    Ok(SignedOut(cleared_cookie(secure(&state.config))))
+    Ok(SignedOut::new(secure(&state.config)))
 }
 
 /// A 204 that carries the cookie, cleared.
 pub(super) struct SignedOut(String);
+
+impl SignedOut {
+    /// The cookie cleared with `secure`, which must be that of the cookie it
+    /// replaces: a browser refuses to overwrite a `Secure` cookie otherwise.
+    pub(super) fn new(secure: bool) -> Self {
+        Self(cleared_cookie(secure))
+    }
+}
 
 impl IntoResponse for SignedOut {
     fn into_response(self) -> Response {
