@@ -133,6 +133,14 @@ async fn serves_hashed_assets_immutable_and_spa_routes_no_cache() {
     assert_eq!(api_json["error"]["code"], "not_found");
 }
 
+/// The value of the CSP directive `name`, as the header's `;`-separated list
+/// carries it.
+fn directive<'a>(csp: &'a str, name: &str) -> Option<&'a str> {
+    csp.split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix(name)?.strip_prefix(' '))
+}
+
 #[tokio::test]
 async fn every_response_carries_security_headers_without_unsafe_inline_script() {
     let app = test_app();
@@ -175,6 +183,42 @@ async fn every_response_carries_security_headers_without_unsafe_inline_script() 
         assert!(
             csp.contains("manifest-src 'self'"),
             "CSP must allow manifest-src 'self' on {path}, got: {csp}"
+        );
+
+        // Google's button, and no more of Google: its script, the iframe and
+        // the stylesheet it loads, and the endpoints it calls. `script-src`
+        // is exactly the app's own origin and Google's script.
+        for (name, value) in [
+            (
+                "script-src",
+                "'self' https://accounts.google.com/gsi/client",
+            ),
+            ("frame-src", "https://accounts.google.com/gsi/"),
+            ("connect-src", "'self' https://accounts.google.com/gsi/"),
+            (
+                "style-src",
+                "'self' 'unsafe-inline' https://accounts.google.com/gsi/style",
+            ),
+        ] {
+            assert_eq!(
+                directive(csp, name),
+                Some(value),
+                "CSP directive {name} on {path}, got: {csp}"
+            );
+        }
+        assert!(
+            !csp.contains("unsafe-eval"),
+            "CSP must not include 'unsafe-eval' on {path}, got: {csp}"
+        );
+
+        // The COOP is a document's header: the shell's, wherever it is served.
+        let document = path == "/" || path == "/leads";
+        assert_eq!(
+            headers
+                .get("cross-origin-opener-policy")
+                .and_then(|v| v.to_str().ok()),
+            document.then_some("same-origin; same-origin-allow-popups"),
+            "cross-origin-opener-policy on {path}"
         );
     }
 
