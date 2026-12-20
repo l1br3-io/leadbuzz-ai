@@ -38,22 +38,27 @@ function refused(status: number, message: string): Response {
   return answer(status, { error: { code: "validation_error", message } });
 }
 
+/** The API with Google off: `GET /api/auth/config` always says so, and the
+ * answers given are for every other call, in order. */
 function stubFetch(...answers: Array<Response | Error>) {
-  const fetchMock = vi.fn();
-  for (const next of answers) {
-    if (next instanceof Error) {
-      fetchMock.mockRejectedValueOnce(next);
-    } else {
-      fetchMock.mockResolvedValueOnce(next);
+  const queue = [...answers];
+  const fetchMock = vi.fn((path: string) => {
+    if (path === "/api/auth/config") {
+      return Promise.resolve(answer(200, { google: null }));
     }
-  }
+    const next = queue.shift();
+    return next instanceof Error ? Promise.reject(next) : Promise.resolve(next);
+  });
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
 
-/** What the call `fetch` got at `index` was: its path, and its body parsed. */
+/** What the `index`th call for a link was: its path, and its body parsed. */
 function sent(fetchMock: ReturnType<typeof vi.fn>, index = 0) {
-  const [path, init] = fetchMock.mock.calls[index] ?? [];
+  const calls = fetchMock.mock.calls.filter(([path]) =>
+    String(path).startsWith("/api/auth/magic-link"),
+  );
+  const [path, init] = calls[index] ?? [];
   return {
     path: String(path),
     method: String(init?.method ?? "GET"),

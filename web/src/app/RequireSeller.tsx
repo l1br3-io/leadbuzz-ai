@@ -8,8 +8,9 @@ export function RequireSeller() {
   const { who, refresh } = useSeller();
   const location = useLocation();
 
+  // The seller read at the gate is the page's to show, so no page asks again.
   if (who.status === "seller") {
-    return <Outlet />;
+    return <Outlet context={who.seller} />;
   }
 
   // A failed reading is not a guest: a server that cannot be reached would

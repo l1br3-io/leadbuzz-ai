@@ -4,6 +4,7 @@ import { type ApiError, api, asApiError } from "../api/client";
 import type { LinkRequested } from "../api/types/LinkRequested";
 import type { LinkUsed } from "../api/types/LinkUsed";
 import { Page } from "../components/Page";
+import { GoogleButton } from "./GoogleButton";
 import { safeNext } from "./next";
 
 const BUTTON =
@@ -42,6 +43,7 @@ export function MagicLinkForm({ next }: { next: string | null }) {
   return (
     <Page>
       <h1 className="font-semibold text-2xl tracking-tight">Sign in</h1>
+      <GoogleButton />
       <LinkRequestForm next={next} />
     </Page>
   );
