@@ -4,13 +4,16 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod health;
+pub mod identity;
 pub mod jobs;
 pub mod web;
 
 use std::sync::Arc;
 
 use axum::Router;
+use axum::middleware::from_fn_with_state;
 use config::Config;
+use error::AppError;
 use sqlx::PgPool;
 
 #[derive(Debug, Clone)]
@@ -19,8 +22,27 @@ pub struct AppState {
     pub db: PgPool,
 }
 
+/// Builds the app the binary serves: the API under `/api`, `/healthz`, and
+/// the PWA.
 pub fn router(state: AppState) -> Router {
-    web::router_with_assets(state, Arc::new(web::EmbeddedAssets::new()))
+    let api = api_router(&state, Router::new());
+    web::router_with_assets(state, Arc::new(web::EmbeddedAssets::new()), api)
+}
+
+/// Builds the `/api` router: every module's routes, over the API's 404
+/// fallback, under the Origin check.
+///
+/// The Origin check is layered last, so it covers the module routes and the
+/// fallback alike; a module's own `Extension`s stay with its routes.
+pub fn api_router(state: &AppState, modules: Router<AppState>) -> Router<AppState> {
+    modules.fallback(api_not_found).layer(from_fn_with_state(
+        state.clone(),
+        identity::origin::origin_check,
+    ))
+}
+
+async fn api_not_found() -> AppError {
+    AppError::NotFound
 }
 
 /// Returns the crate version compiled from `Cargo.toml`.

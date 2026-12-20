@@ -133,10 +133,17 @@ fn is_no_cache_file(path: &str) -> bool {
     path == "index.html" || path == ".gitkeep" || path == "sw.js" || path.ends_with(".webmanifest")
 }
 
-/// Builds the full HTTP router serving the API, `/healthz`, and embedded PWA assets.
-pub fn router_with_assets(state: AppState, assets: Arc<dyn Assets>) -> Router {
-    let api = Router::new().fallback(api_not_found);
-
+/// Builds the full HTTP router serving `api` under `/api`, `/healthz`, and
+/// embedded PWA assets.
+///
+/// `api` is the `/api` router, still waiting for its state; the state given
+/// here serves it too. Nesting strips the `/api` prefix, so the API's routes
+/// and middleware see only the path that follows.
+pub fn router_with_assets(
+    state: AppState,
+    assets: Arc<dyn Assets>,
+    api: Router<AppState>,
+) -> Router {
     let security_stack = ServiceBuilder::new()
         .layer(SetResponseHeaderLayer::if_not_present(
             HeaderName::from_static("x-content-type-options"),
@@ -164,10 +171,6 @@ pub fn router_with_assets(state: AppState, assets: Arc<dyn Assets>) -> Router {
         .with_state(state)
         .layer(security_stack)
         .layer(axum::middleware::from_fn(request_id_middleware))
-}
-
-async fn api_not_found() -> AppError {
-    AppError::NotFound
 }
 
 async fn serve_spa(uri: Uri, Extension(assets): Extension<Arc<dyn Assets>>) -> Response {

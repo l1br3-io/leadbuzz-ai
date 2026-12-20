@@ -4,19 +4,20 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use leadbuzz::AppState;
-use leadbuzz::config::{Config, Env, LogFormat};
+use leadbuzz::api_router;
+use leadbuzz::config::Config;
 use leadbuzz::web::{Assets, MemoryAssets, router_with_assets};
 use serde_json::Value;
 use tower::ServiceExt;
 
 fn test_state() -> AppState {
     AppState {
-        config: Config {
-            database_url: "postgres:///leadbuzz_test".to_owned(),
-            bind_addr: "127.0.0.1:0".parse().expect("valid socket addr"),
-            env: Env::Development,
-            log_format: LogFormat::Pretty,
-        },
+        config: Config::from_lookup(|key| match key {
+            "LEADBUZZ_DATABASE_URL" => Some("postgres:///leadbuzz_test".to_owned()),
+            "LEADBUZZ_PUBLIC_ORIGIN" => Some("http://127.0.0.1:5173".to_owned()),
+            _ => None,
+        })
+        .expect("test config loads"),
         db: sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://127.0.0.1:1/unused")
             .expect("build lazy pool"),
@@ -39,6 +40,13 @@ fn sample_assets() -> Arc<dyn Assets> {
     )
 }
 
+/// The app as `router` assembles it, over in-memory assets.
+fn test_app() -> Router {
+    let state = test_state();
+    let api = api_router(&state, Router::new());
+    router_with_assets(state, sample_assets(), api)
+}
+
 async fn get(app: Router, uri: &str) -> axum::response::Response {
     app.oneshot(
         Request::builder()
@@ -53,7 +61,7 @@ async fn get(app: Router, uri: &str) -> axum::response::Response {
 
 #[tokio::test]
 async fn serves_hashed_assets_immutable_and_spa_routes_no_cache() {
-    let app = router_with_assets(test_state(), sample_assets());
+    let app = test_app();
 
     let asset = get(app.clone(), "/assets/app-AbCd1234.js").await;
     assert_eq!(asset.status(), StatusCode::OK);
@@ -127,7 +135,7 @@ async fn serves_hashed_assets_immutable_and_spa_routes_no_cache() {
 
 #[tokio::test]
 async fn every_response_carries_security_headers_without_unsafe_inline_script() {
-    let app = router_with_assets(test_state(), sample_assets());
+    let app = test_app();
 
     for path in ["/", "/leads", "/assets/app-AbCd1234.css", "/api/nope"] {
         let response = get(app.clone(), path).await;

@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
 use thiserror::Error;
@@ -22,6 +22,11 @@ pub const KEYS: &[ConfigKey] = &[
         name: "LEADBUZZ_DATABASE_URL",
         requirement: KeyRequirement::Required,
         meaning: "Postgres connection string",
+    },
+    ConfigKey {
+        name: "LEADBUZZ_PUBLIC_ORIGIN",
+        requirement: KeyRequirement::Required,
+        meaning: "The origin the app is served from, as scheme://host[:port]",
     },
     ConfigKey {
         name: "LEADBUZZ_BIND_ADDR",
@@ -96,9 +101,31 @@ impl FromStr for LogFormat {
     }
 }
 
+/// The origin the app is served from, as a browser writes it: `scheme://host[:port]`.
+///
+/// Links are built on it, and the `Origin` header of a state-changing API
+/// request must equal it as an exact string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicOrigin(String);
+
+impl PublicOrigin {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for PublicOrigin {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        validate_public_origin(s).map(Self)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub database_url: String,
+    pub public_origin: PublicOrigin,
     pub bind_addr: SocketAddr,
     pub env: Env,
     pub log_format: LogFormat,
@@ -108,6 +135,7 @@ impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
             .field("database_url", &"[REDACTED]")
+            .field("public_origin", &self.public_origin)
             .field("bind_addr", &self.bind_addr)
             .field("env", &self.env)
             .field("log_format", &self.log_format)
@@ -168,6 +196,89 @@ fn validate_database_url(raw: &str) -> Result<String, ConfigError> {
     Ok(trimmed.to_owned())
 }
 
+/// Accepts `scheme://host[:port]` and nothing else, and returns it the way a
+/// browser sends it: lowercase, and without the scheme's default port.
+fn validate_public_origin(raw: &str) -> Result<String, String> {
+    const SHAPE: &str = "must be scheme://host[:port], such as https://leadbuzz.example";
+    const BARE: &str = "must carry a scheme, a host, and at most a port, with no path, trailing slash, query, fragment, or credentials";
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("must not be empty".to_owned());
+    }
+    let Some((scheme, authority)) = trimmed.split_once("://") else {
+        return Err(SHAPE.to_owned());
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("the scheme must be http or https, not '{scheme}'"));
+    }
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@', '\\', '%'])
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(BARE.to_owned());
+    }
+    let (host, port) = split_authority(authority)?;
+    let port = match port {
+        Some(port) if port != default_port(&scheme) => Some(port),
+        _ => None,
+    };
+    Ok(match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+fn default_port(scheme: &str) -> u16 {
+    if scheme == "https" { 443 } else { 80 }
+}
+
+/// Splits `host[:port]` into its lowercased host and its port.
+fn split_authority(authority: &str) -> Result<(String, Option<u16>), String> {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (addr, rest) = bracketed
+            .split_once(']')
+            .ok_or("an IPv6 address must be closed with ']'")?;
+        let addr = addr
+            .parse::<Ipv6Addr>()
+            .map_err(|_| format!("'{addr}' is not an IPv6 address"))?;
+        let port = match rest.strip_prefix(':') {
+            Some(port) => Some(parse_port(port)?),
+            None if rest.is_empty() => None,
+            None => return Err(format!("unexpected text after ']': '{rest}'")),
+        };
+        return Ok((format!("[{addr}]"), port));
+    }
+
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(parse_port(port)?)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "'{host}' is not a host name (write an international name in punycode)"
+        ));
+    }
+    Ok((host.to_ascii_lowercase(), port))
+}
+
+fn parse_port(port: &str) -> Result<u16, String> {
+    let port = port
+        .parse::<u16>()
+        .map_err(|_| format!("'{port}' is not a port"))?;
+    if port == 0 {
+        return Err("the port must not be 0".to_owned());
+    }
+    Ok(port)
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         let _ = dotenvy::dotenv();
@@ -186,6 +297,18 @@ impl Config {
                 });
             }
         };
+
+        let origin_raw = lookup("LEADBUZZ_PUBLIC_ORIGIN").ok_or(ConfigError::MissingVar {
+            key: "LEADBUZZ_PUBLIC_ORIGIN",
+        })?;
+        let public_origin =
+            origin_raw
+                .parse::<PublicOrigin>()
+                .map_err(|reason| ConfigError::InvalidVar {
+                    key: "LEADBUZZ_PUBLIC_ORIGIN",
+                    value: origin_raw,
+                    reason,
+                })?;
 
         let bind_raw = lookup("LEADBUZZ_BIND_ADDR")
             .unwrap_or_else(|| default_for("LEADBUZZ_BIND_ADDR").to_owned());
@@ -220,6 +343,7 @@ impl Config {
 
         Ok(Self {
             database_url,
+            public_origin,
             bind_addr,
             env,
             log_format,
@@ -277,13 +401,112 @@ mod tests {
         );
     }
 
+    /// Every required key with a value good enough to load.
+    const REQUIRED: &[(&str, &str)] = &[
+        ("LEADBUZZ_DATABASE_URL", "postgres:///leadbuzz_dev"),
+        ("LEADBUZZ_PUBLIC_ORIGIN", "http://127.0.0.1:5173"),
+    ];
+
+    /// Loads the required keys, with `LEADBUZZ_PUBLIC_ORIGIN` set to `origin`.
+    fn load_with(origin: &str) -> Result<Config, ConfigError> {
+        Config::from_lookup(|key| match key {
+            "LEADBUZZ_PUBLIC_ORIGIN" => Some(origin.to_owned()),
+            _ => REQUIRED
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned()),
+        })
+    }
+
     #[test]
-    fn optional_keys_use_documented_defaults() {
-        let cfg = Config::from_lookup(lookup_from(&[(
+    fn missing_public_origin_names_the_key() {
+        let err = Config::from_lookup(lookup_from(&[(
             "LEADBUZZ_DATABASE_URL",
             "postgres:///leadbuzz_dev",
         )]))
-        .expect("defaults should load");
+        .expect_err("a missing public origin must fail");
+
+        assert_eq!(
+            err,
+            ConfigError::MissingVar {
+                key: "LEADBUZZ_PUBLIC_ORIGIN"
+            }
+        );
+        assert!(
+            err.to_string().contains("LEADBUZZ_PUBLIC_ORIGIN"),
+            "the key is not named: {err}"
+        );
+    }
+
+    #[test]
+    fn public_origin_with_a_path_or_a_trailing_slash_is_refused() {
+        for value in ["https://leadbuzz.example/app", "https://leadbuzz.example/"] {
+            let err = load_with(value).expect_err("an origin with a path must fail");
+
+            let msg = err.to_string();
+            assert!(msg.contains("LEADBUZZ_PUBLIC_ORIGIN"), "{msg}");
+            assert!(msg.contains(value), "the bad value is not named: {msg}");
+        }
+    }
+
+    #[test]
+    fn public_origin_is_refused_unless_it_is_a_bare_http_origin() {
+        let refused = [
+            "",
+            "leadbuzz.example",
+            "ftp://leadbuzz.example",
+            "https://",
+            "https://user:pass@leadbuzz.example",
+            "https://leadbuzz.example?next=/leads",
+            "https://leadbuzz.example#top",
+            "https://leadbuzz.example:not-a-port",
+            "https://leadbuzz.example:0",
+            "https://leadbuzz.example:99999",
+            "https://bücher.example",
+            "http://::1",
+        ];
+
+        for value in refused {
+            let err = load_with(value).expect_err("must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("LEADBUZZ_PUBLIC_ORIGIN"), "{value}: {msg}");
+        }
+    }
+
+    #[test]
+    fn public_origin_is_kept_the_way_a_browser_sends_it() {
+        let origin = |value: &str| {
+            load_with(value)
+                .expect("valid origin")
+                .public_origin
+                .as_str()
+                .to_owned()
+        };
+
+        assert_eq!(
+            origin("https://leadbuzz.example"),
+            "https://leadbuzz.example"
+        );
+        assert_eq!(
+            origin("https://leadbuzz.example:443"),
+            "https://leadbuzz.example"
+        );
+        assert_eq!(origin("http://127.0.0.1:5173"), "http://127.0.0.1:5173");
+        assert_eq!(origin("http://localhost"), "http://localhost");
+        assert_eq!(origin("http://[::1]:5173"), "http://[::1]:5173");
+        assert_eq!(
+            origin("HTTPS://Leadbuzz.Example"),
+            "https://leadbuzz.example"
+        );
+        assert_eq!(
+            origin("  https://leadbuzz.example  "),
+            "https://leadbuzz.example"
+        );
+    }
+
+    #[test]
+    fn optional_keys_use_documented_defaults() {
+        let cfg = Config::from_lookup(lookup_from(REQUIRED)).expect("defaults should load");
 
         assert_eq!(cfg.database_url, "postgres:///leadbuzz_dev");
         assert_eq!(
@@ -298,6 +521,7 @@ mod tests {
     fn invalid_bind_addr_names_key_and_bad_value() {
         let err = Config::from_lookup(lookup_from(&[
             ("LEADBUZZ_DATABASE_URL", "postgres:///leadbuzz_dev"),
+            ("LEADBUZZ_PUBLIC_ORIGIN", "http://127.0.0.1:5173"),
             ("LEADBUZZ_BIND_ADDR", "not-a-socket"),
         ]))
         .expect_err("bad bind addr must fail");
@@ -310,6 +534,7 @@ mod tests {
     fn invalid_env_names_key_and_bad_value() {
         let err = Config::from_lookup(lookup_from(&[
             ("LEADBUZZ_DATABASE_URL", "postgres:///leadbuzz_dev"),
+            ("LEADBUZZ_PUBLIC_ORIGIN", "http://127.0.0.1:5173"),
             ("LEADBUZZ_ENV", "staging"),
         ]))
         .expect_err("bad env must fail");
@@ -322,6 +547,7 @@ mod tests {
     fn invalid_log_format_names_key_and_bad_value() {
         let err = Config::from_lookup(lookup_from(&[
             ("LEADBUZZ_DATABASE_URL", "postgres:///leadbuzz_dev"),
+            ("LEADBUZZ_PUBLIC_ORIGIN", "http://127.0.0.1:5173"),
             ("LEADBUZZ_LOG_FORMAT", "xml"),
         ]))
         .expect_err("bad log format must fail");
@@ -347,10 +573,13 @@ mod tests {
 
     #[test]
     fn debug_redacts_database_url() {
-        let cfg = Config::from_lookup(lookup_from(&[(
-            "LEADBUZZ_DATABASE_URL",
-            "postgres://user:topsecret@localhost/leadbuzz",
-        )]))
+        let cfg = Config::from_lookup(lookup_from(&[
+            (
+                "LEADBUZZ_DATABASE_URL",
+                "postgres://user:topsecret@localhost/leadbuzz",
+            ),
+            ("LEADBUZZ_PUBLIC_ORIGIN", "http://127.0.0.1:5173"),
+        ]))
         .expect("valid config");
         let debug = format!("{cfg:?}");
         assert!(
@@ -378,7 +607,12 @@ mod tests {
                         "omitting required key {} should fail naming it",
                         key.name
                     );
-                    minimal.insert(key.name.to_owned(), "postgres:///leadbuzz_dev".to_owned());
+                    let sample = match key.name {
+                        "LEADBUZZ_DATABASE_URL" => "postgres:///leadbuzz_dev",
+                        "LEADBUZZ_PUBLIC_ORIGIN" => "http://127.0.0.1:5173",
+                        other => panic!("untested required key in contract test: {other}"),
+                    };
+                    minimal.insert(key.name.to_owned(), sample.to_owned());
                 }
                 KeyRequirement::Optional(default) => {
                     // Verify optional keys succeed without being set.

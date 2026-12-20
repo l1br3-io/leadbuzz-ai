@@ -4,7 +4,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::IntoResponse;
 use leadbuzz::AppState;
-use leadbuzz::config::{Config, Env, LogFormat};
+use leadbuzz::config::Config;
 use leadbuzz::error::{AppError, REQUEST_ID_HEADER, with_request_id};
 use leadbuzz::router;
 use serde_json::{Value, json};
@@ -12,12 +12,12 @@ use tower::ServiceExt;
 
 fn test_state() -> AppState {
     AppState {
-        config: Config {
-            database_url: "postgres:///leadbuzz_test".to_owned(),
-            bind_addr: "127.0.0.1:0".parse().expect("valid socket addr"),
-            env: Env::Development,
-            log_format: LogFormat::Pretty,
-        },
+        config: Config::from_lookup(|key| match key {
+            "LEADBUZZ_DATABASE_URL" => Some("postgres:///leadbuzz_test".to_owned()),
+            "LEADBUZZ_PUBLIC_ORIGIN" => Some("http://127.0.0.1:5173".to_owned()),
+            _ => None,
+        })
+        .expect("test config loads"),
         db: sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://127.0.0.1:1/unused")
             .expect("build lazy pool"),

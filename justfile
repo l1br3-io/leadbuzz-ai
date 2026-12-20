@@ -202,7 +202,8 @@ e2e:
 
     LEADBUZZ_DATABASE_URL="$scratch_url" \
         LEADBUZZ_BIND_ADDR="$bind_addr" \
-        LEADBUZZ_ENV="production" \
+        LEADBUZZ_PUBLIC_ORIGIN="http://${bind_addr}" \
+        LEADBUZZ_ENV="development" \
         LEADBUZZ_LOG_FORMAT="pretty" \
         ./server/target/release/leadbuzz >"$server_log" 2>&1 &
     server_pid=$!
