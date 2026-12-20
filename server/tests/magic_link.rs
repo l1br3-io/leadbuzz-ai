@@ -86,6 +86,7 @@ fn app(pool: &PgPool, mailer: Arc<FakeMailer>) -> (Router, Arc<FakeClock>) {
     let services = identity::Services {
         limiter: Arc::new(RateLimiter::with_clock(clock.clone())),
         mailer,
+        ..identity::Services::new(&state.config)
     };
     let api = leadbuzz::api_router(&state, Router::new().merge(identity::routes(services)));
 

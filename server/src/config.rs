@@ -43,6 +43,11 @@ pub const KEYS: &[ConfigKey] = &[
         meaning: "The address sign-in mail is sent from",
     },
     ConfigKey {
+        name: "LEADBUZZ_GOOGLE_CLIENT_ID",
+        requirement: KeyRequirement::RequiredInProduction,
+        meaning: "Google OAuth client ID, which turns Google sign-in on",
+    },
+    ConfigKey {
         name: "LEADBUZZ_BIND_ADDR",
         requirement: KeyRequirement::Optional("127.0.0.1:8080"),
         meaning: "Where the API and PWA listen",
@@ -154,6 +159,9 @@ pub struct Config {
     pub resend_api_key: Option<String>,
     /// The address sign-in mail is sent from, as `name <address>`.
     pub email_from: Option<String>,
+    /// The OAuth client ID Google issued this app, which turns Google sign-in
+    /// on. It is public by design: the browser sends it with every sign-in.
+    pub google_client_id: Option<String>,
     pub bind_addr: SocketAddr,
     pub env: Env,
     pub log_format: LogFormat,
@@ -173,6 +181,7 @@ impl fmt::Debug for Config {
                 &self.resend_api_key.as_ref().map(|_| "[REDACTED]"),
             )
             .field("email_from", &self.email_from)
+            .field("google_client_id", &self.google_client_id)
             .field("bind_addr", &self.bind_addr)
             .field("env", &self.env)
             .field("log_format", &self.log_format)
@@ -446,15 +455,17 @@ impl Config {
                 reason,
             })?;
 
-        // The mail keys are production's to insist on.
+        // The mail keys and the Google client ID are production's to insist on.
         let resend_api_key = production_required(&lookup, "LEADBUZZ_RESEND_API_KEY", env)?;
         let email_from = production_required(&lookup, "LEADBUZZ_EMAIL_FROM", env)?;
+        let google_client_id = production_required(&lookup, "LEADBUZZ_GOOGLE_CLIENT_ID", env)?;
 
         Ok(Self {
             database_url,
             public_origin,
             resend_api_key,
             email_from,
+            google_client_id,
             bind_addr,
             env,
             log_format,
@@ -633,6 +644,7 @@ mod tests {
         assert_eq!(cfg.magic_link_ttl, Duration::from_mins(10));
         assert_eq!(cfg.resend_api_key, None);
         assert_eq!(cfg.email_from, None);
+        assert_eq!(cfg.google_client_id, None);
     }
 
     #[test]
@@ -750,6 +762,9 @@ mod tests {
         })
     }
 
+    /// A client ID as Google issues one.
+    const GOOGLE_CLIENT_ID: &str = "123456789012-abc.apps.googleusercontent.com";
+
     /// Loads in `env` with every key but `missing`, which reads as `None`.
     fn load_in(env: &str, missing: &'static str) -> Result<Config, ConfigError> {
         Config::from_lookup(|key| match key {
@@ -757,11 +772,33 @@ mod tests {
             key if key == missing => None,
             "LEADBUZZ_RESEND_API_KEY" => Some("re_test_key".to_owned()),
             "LEADBUZZ_EMAIL_FROM" => Some("leadbuzz <noreply@example.com>".to_owned()),
+            "LEADBUZZ_GOOGLE_CLIENT_ID" => Some(GOOGLE_CLIENT_ID.to_owned()),
             _ => REQUIRED
                 .iter()
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| (*value).to_owned()),
         })
+    }
+
+    #[test]
+    fn the_google_client_id_is_production_s_to_insist_on() {
+        let err = load_in("production", "LEADBUZZ_GOOGLE_CLIENT_ID")
+            .expect_err("production must not start without it");
+
+        assert_eq!(
+            err,
+            ConfigError::MissingVar {
+                key: "LEADBUZZ_GOOGLE_CLIENT_ID",
+            }
+        );
+
+        // Development starts without it, and Google sign-in is off.
+        let off = load_in("development", "LEADBUZZ_GOOGLE_CLIENT_ID")
+            .expect("development starts without it");
+        assert_eq!(off.google_client_id, None);
+
+        let on = load_in("development", "").expect("development starts with it");
+        assert_eq!(on.google_client_id.as_deref(), Some(GOOGLE_CLIENT_ID));
     }
 
     #[test]
@@ -905,6 +942,7 @@ mod tests {
                     let sample = match key.name {
                         "LEADBUZZ_RESEND_API_KEY" => "re_test_key",
                         "LEADBUZZ_EMAIL_FROM" => "leadbuzz <noreply@example.com>",
+                        "LEADBUZZ_GOOGLE_CLIENT_ID" => GOOGLE_CLIENT_ID,
                         other => {
                             panic!("untested production-required key in contract test: {other}")
                         }

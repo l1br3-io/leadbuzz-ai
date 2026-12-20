@@ -95,17 +95,24 @@ pub async fn touch(db: &PgPool, id: Uuid) -> Result<(), AppError> {
     Ok(())
 }
 
-/// The session token a request carries, as the bytes that are hashed. A
-/// request without the cookie, or with one that is not a token, has none.
-pub fn token_from(headers: &HeaderMap) -> Option<Vec<u8>> {
-    let value = headers
+/// The value of the cookie `name`, as the request's `Cookie` headers carry
+/// it: the value and nothing else, so what it means is the caller's to say.
+pub(super) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|header| header.to_str().ok())
         .flat_map(|header| header.split(';'))
         .map(|pair| pair.trim())
-        .find_map(|pair| pair.strip_prefix(COOKIE_NAME)?.strip_prefix('='))?;
-    let bytes = URL_SAFE_NO_PAD.decode(value).ok()?;
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// The session token a request carries, as the bytes that are hashed. A
+/// request without the cookie, or with one that is not a token, has none.
+pub fn token_from(headers: &HeaderMap) -> Option<Vec<u8>> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(cookie_value(headers, COOKIE_NAME)?)
+        .ok()?;
     // A token is the bytes a session was started with. The cleared cookie is
     // shorter, and so is anything else that is not a token.
     (bytes.len() == TOKEN_BYTES).then_some(bytes)

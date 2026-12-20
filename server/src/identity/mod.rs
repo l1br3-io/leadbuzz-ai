@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod client_ip;
+pub mod google;
 pub mod magic_link;
 pub mod mailer;
 pub mod origin;
@@ -17,6 +18,7 @@ use axum::Extension;
 use axum::Router;
 use axum::routing::{get, post};
 
+use google::{GOOGLE_KEYS, GoogleKeys, KeySource};
 use mailer::{LogMailer, Mailer, RESEND_API, ResendMailer};
 use rate_limit::RateLimiter;
 
@@ -29,6 +31,8 @@ use crate::config::Config;
 pub struct Services {
     pub limiter: Arc<RateLimiter>,
     pub mailer: Arc<dyn Mailer>,
+    /// Google's public keys, which every sign-in with Google is read against.
+    pub keys: Arc<dyn KeySource>,
 }
 
 impl Services {
@@ -49,21 +53,26 @@ impl Services {
         Self {
             limiter: Arc::new(RateLimiter::new()),
             mailer,
+            keys: Arc::new(GoogleKeys::new(GOOGLE_KEYS)),
         }
     }
 }
 
 /// The module's routes, as the `/api` router mounts them: `/me`, the
-/// signed-in seller; `/auth/logout`; and `/auth/magic-link` with its
-/// `/verify`, which ask for a sign-in link and use it.
+/// signed-in seller; `/auth/logout`; `/auth/magic-link` with its `/verify`,
+/// which ask for a sign-in link and use it; and `/auth/config` with
+/// `/auth/google`, which tell whether Google is on and sign in with it.
 pub fn routes(services: Services) -> Router<AppState> {
     Router::new()
         .route("/me", get(seller::me))
+        .route("/auth/config", get(google::config))
         .route("/auth/logout", post(session::logout))
         .route("/auth/magic-link", post(magic_link::request))
         .route("/auth/magic-link/verify", post(magic_link::verify))
+        .route("/auth/google", post(google::sign_in))
         .layer(Extension(services.limiter))
         .layer(Extension(services.mailer))
+        .layer(Extension(services.keys))
 }
 
 #[cfg(test)]

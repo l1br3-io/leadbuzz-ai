@@ -1,12 +1,13 @@
 //! The module's tests: its pure pieces (the client address, the limiter, the
-//! cookie, the sign-in link), and its tables on a scratch database (sellers,
-//! sessions, and link tokens).
+//! cookie, the sign-in link, Google's keys), and its tables on a scratch
+//! database (sellers, sessions, link tokens, and used credentials).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Extension;
+use axum::Json;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request as AxumRequest;
@@ -18,6 +19,7 @@ use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeDelta, Utc};
+use jsonwebtoken::jwk::JwkSet;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -28,6 +30,9 @@ use uuid::Uuid;
 
 use super::Services;
 use super::client_ip::{ClientIp, client_ip};
+use super::google::{
+    AuthConfig, Cached, GoogleKeys, KeySource, MIN_REFETCH, authoritative, max_age, reusable,
+};
 use super::magic_link::{
     self, LinkRequested, LinkUsed, MagicLinkRequest, VerifyLink, link, link_mail, normalize_email,
     safe_next,
@@ -575,6 +580,7 @@ fn exported_types() -> Vec<(&'static str, fn(&Config) -> Result<(), ts_rs::Expor
         ("LinkRequested", LinkRequested::export),
         ("VerifyLink", VerifyLink::export),
         ("LinkUsed", LinkUsed::export),
+        ("AuthConfig", AuthConfig::export),
     ]
 }
 
@@ -846,6 +852,10 @@ fn app_config(env: Env, key: Option<&str>, from: Option<&str>) -> crate::config:
         "LEADBUZZ_ENV" => Some(env.as_str().to_owned()),
         "LEADBUZZ_RESEND_API_KEY" => key.map(str::to_owned),
         "LEADBUZZ_EMAIL_FROM" => from.map(str::to_owned),
+        // Production does not start without it either. It is a public string,
+        // and nothing is asked of Google here.
+        "LEADBUZZ_GOOGLE_CLIENT_ID" => (env == Env::Production)
+            .then(|| "123456789012-abc.apps.googleusercontent.com".to_owned()),
         _ => None,
     })
     .expect("a config that loads")
@@ -1019,3 +1029,274 @@ async fn expired_link_tokens_go_when_the_table_is_written(pool: PgPool) {
         .expect("counted");
     assert_eq!(live, 1, "only the fresh token is left");
 }
+
+// ---- Google sign-in ----
+
+#[test]
+fn the_jwt_library_has_exactly_one_crypto_backend() {
+    // The crate takes the backend from its compiled features and panics on
+    // use unless there is exactly one. A build that breaks that fails here,
+    // not on the first seller.
+    assert!(jsonwebtoken::crypto::CryptoProvider::try_get_default().is_some());
+}
+
+#[test]
+fn google_is_authoritative_for_gmail_and_hosted_domains_only() {
+    assert!(authoritative("someone@gmail.com", None), "a Gmail address");
+    assert!(authoritative("someone@gmail.com", Some("gmail.com")));
+    assert!(
+        authoritative("someone@example.com", Some("example.com")),
+        "a Workspace account"
+    );
+    assert!(
+        !authoritative("someone@example.com", None),
+        "Google's own warning: a Google account can claim any other address"
+    );
+    assert!(
+        !authoritative("someone@example.com", Some("")),
+        "an empty hosted domain says nothing"
+    );
+    assert!(!authoritative("someone@googlemail.com", None));
+    assert!(!authoritative("someone@gmail.com.evil.example", None));
+}
+
+#[test]
+fn the_key_set_is_kept_for_as_long_as_cache_control_says() {
+    assert_eq!(
+        max_age(Some("public, max-age=20608, must-revalidate, no-transform")),
+        Duration::from_secs(20608)
+    );
+    assert_eq!(max_age(Some("MAX-AGE=5")), Duration::from_secs(5));
+    assert_eq!(max_age(Some("max-age=0")), Duration::ZERO);
+    assert_eq!(max_age(Some("no-store")), Duration::ZERO);
+    assert_eq!(max_age(Some("no-cache")), Duration::ZERO);
+    // Nothing usable said: an hour, short enough for Google's rotations to
+    // arrive, long enough to spare Google a fetch per sign-in.
+    assert_eq!(max_age(None), HOUR);
+    assert_eq!(max_age(Some("max-age=soon")), HOUR);
+}
+
+#[test]
+fn a_cached_key_set_is_reused_while_fresh_and_it_holds_the_key() {
+    let now = Instant::now();
+    let two_hours_old = cached(key_set(&["key-1"]), 4 * HOUR, 2 * HOUR, now);
+
+    assert!(
+        reusable(&two_hours_old, Some("key-1"), now),
+        "fresh, and the key is in it"
+    );
+    assert!(
+        reusable(&two_hours_old, None, now),
+        "a credential that names no key tries the set"
+    );
+    assert!(
+        !reusable(&two_hours_old, Some("key-2"), now),
+        "a key Google has not shown us yet: fetch again"
+    );
+    assert!(
+        !reusable(
+            &cached(key_set(&["key-1"]), Duration::ZERO, 2 * HOUR, now),
+            Some("key-1"),
+            now
+        ),
+        "no longer fresh"
+    );
+}
+
+#[test]
+fn a_key_set_fetched_a_moment_ago_is_not_fetched_again_at_once() {
+    let now = Instant::now();
+
+    // A request naming an unknown key must not make every request a fetch.
+    assert!(
+        reusable(
+            &cached(key_set(&["key-1"]), HOUR, Duration::ZERO, now),
+            Some("key-2"),
+            now
+        ),
+        "within the floor, even for a key the set lacks"
+    );
+    assert!(
+        reusable(
+            &cached(key_set(&["key-1"]), Duration::ZERO, Duration::ZERO, now),
+            None,
+            now
+        ),
+        "within the floor, even for a set that is no longer fresh"
+    );
+    assert!(
+        !reusable(
+            &cached(key_set(&["key-1"]), Duration::ZERO, 2 * MIN_REFETCH, now),
+            None,
+            now
+        ),
+        "the floor has passed, and the set is not fresh"
+    );
+}
+
+/// What the mock Google answers, and how many times it has answered.
+#[derive(Clone)]
+struct Certs {
+    status: StatusCode,
+    body: Value,
+    cache_control: &'static str,
+    fetches: Arc<Mutex<usize>>,
+}
+
+async fn certs(State(state): State<Certs>) -> Response {
+    *state.fetches.lock().expect("not poisoned") += 1;
+    (
+        [(header::CACHE_CONTROL, state.cache_control)],
+        (state.status, Json(state.body)),
+    )
+        .into_response()
+}
+
+/// Google's keys endpoint standing on the loopback interface: it answers
+/// every request the same way, and counts them.
+struct MockGoogle {
+    endpoint: String,
+    fetches: Arc<Mutex<usize>>,
+}
+
+impl MockGoogle {
+    async fn start(status: StatusCode, body: &str, cache_control: &'static str) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a port");
+        let endpoint = format!(
+            "http://{}/certs",
+            listener.local_addr().expect("the address")
+        );
+        let fetches = Arc::new(Mutex::new(0));
+        let app = Router::new().route("/certs", get(certs)).with_state(Certs {
+            status,
+            body: serde_json::from_str(body).expect("json"),
+            cache_control,
+            fetches: Arc::clone(&fetches),
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        Self { endpoint, fetches }
+    }
+
+    fn fetches(&self) -> usize {
+        *self.fetches.lock().expect("not poisoned")
+    }
+}
+
+/// Google's published set as the mock serves it: two keys, by id as far as
+/// the cache is concerned.
+const GOOGLE_KEYS_JSON: &str = r#"{"keys":[
+    {"kty":"RSA","alg":"RS256","kid":"key-1","n":"AAAA","e":"AQAB"},
+    {"kty":"RSA","alg":"RS256","kid":"key-2","n":"AAAA","e":"AQAB"}
+]}"#;
+
+#[tokio::test]
+async fn the_keys_are_fetched_once_and_kept_while_cache_control_says() {
+    let mock = MockGoogle::start(StatusCode::OK, GOOGLE_KEYS_JSON, "public, max-age=20608").await;
+    let keys = GoogleKeys::new(mock.endpoint.clone());
+
+    let first = keys.keys(Some("key-1")).await.expect("google answers");
+    let second = keys.keys(Some("key-1")).await.expect("google answers");
+
+    assert_eq!(first.keys.len(), 2, "both published keys");
+    assert!(Arc::ptr_eq(&first, &second), "the same set, not a copy");
+    assert_eq!(mock.fetches(), 1);
+}
+
+#[tokio::test]
+async fn a_request_naming_an_unknown_key_does_not_fetch_again_at_once() {
+    // `max-age=0` leaves the set never fresh, so only the floor between two
+    // fetches can keep the second request from fetching.
+    let mock = MockGoogle::start(StatusCode::OK, GOOGLE_KEYS_JSON, "max-age=0").await;
+    let keys = GoogleKeys::new(mock.endpoint.clone());
+
+    keys.keys(Some("key-1")).await.expect("google answers");
+    let again = keys
+        .keys(Some("key-nobody-published"))
+        .await
+        .expect("google answers");
+
+    assert_eq!(again.keys.len(), 2);
+    assert_eq!(mock.fetches(), 1, "not one fetch per request");
+}
+
+#[tokio::test]
+async fn requests_arriving_together_share_one_fetch() {
+    let mock = MockGoogle::start(StatusCode::OK, GOOGLE_KEYS_JSON, "max-age=3600").await;
+    let keys = Arc::new(GoogleKeys::new(mock.endpoint.clone()));
+    let arrivals = (0..8).map(|_| {
+        let keys = Arc::clone(&keys);
+        tokio::spawn(async move { keys.keys(None).await.expect("google answers") })
+    });
+
+    for arrival in arrivals {
+        arrival.await.expect("the request finishes");
+    }
+    assert_eq!(mock.fetches(), 1, "one fetch for the eight");
+}
+
+#[tokio::test]
+async fn an_answer_that_is_no_key_set_is_an_error() {
+    for (status, body) in [
+        (StatusCode::INTERNAL_SERVER_ERROR, GOOGLE_KEYS_JSON),
+        (StatusCode::OK, r#"{"message":"nothing here"}"#),
+        (StatusCode::OK, r#"{"keys":[]}"#),
+    ] {
+        let mock = MockGoogle::start(status, body, "max-age=3600").await;
+        let keys = GoogleKeys::new(mock.endpoint.clone());
+
+        let err = keys
+            .keys(None)
+            .await
+            .expect_err("no key set in that answer");
+
+        assert!(!err.0.is_empty(), "the cause is kept for the log");
+    }
+}
+
+#[tokio::test]
+async fn a_key_source_nobody_answers_is_an_error() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a port");
+    let endpoint = format!(
+        "http://{}/certs",
+        listener.local_addr().expect("the address")
+    );
+    drop(listener);
+    let keys = GoogleKeys::new(endpoint);
+
+    let err = keys.keys(None).await.expect_err("nothing listens there");
+
+    assert!(!err.0.is_empty(), "the cause is kept for the log");
+}
+
+/// A key set with the given key ids, as a cache holds it.
+fn key_set(kids: &[&str]) -> Arc<JwkSet> {
+    Arc::new(JwkSet {
+        keys: kids
+            .iter()
+            .map(|kid| {
+                serde_json::from_value(json!({
+                    "kty": "RSA", "alg": "RS256", "kid": kid, "n": "", "e": "",
+                }))
+                .expect("a JWK")
+            })
+            .collect(),
+    })
+}
+
+/// A cached set fetched `fetched_ago`, fresh for `fresh_for` from `now`.
+fn cached(keys: Arc<JwkSet>, fresh_for: Duration, fetched_ago: Duration, now: Instant) -> Cached {
+    Cached {
+        keys,
+        fresh_until: now + fresh_for,
+        fetched_at: now - fetched_ago,
+    }
+}
+
+const HOUR: Duration = Duration::from_secs(3600);

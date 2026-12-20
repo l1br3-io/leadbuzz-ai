@@ -28,10 +28,18 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 rust-embed = "8"
 secrecy = "0.10.3"
 ts-rs = { version = "12.0.1", features = ["chrono-impl", "uuid-impl", "serde-json-impl"] }
+# Only the `aws_lc_rs` backend, the provider the binary already links for TLS,
+# and none of the default features: Google's keys arrive as a JWK set, not as
+# PEM. The crate panics on use unless exactly one backend is compiled in.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }
+# The tests generate the RSA key pair they sign Google credentials with. The
+# binary already links this crate, through `jsonwebtoken` and `reqwest`, and
+# with the features those enable; this turns none on of its own.
+aws-lc-rs = { version = "1", default-features = false }
 
 [lints.clippy]
 unwrap_used = "warn"

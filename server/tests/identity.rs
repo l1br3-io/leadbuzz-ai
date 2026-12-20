@@ -22,8 +22,9 @@ const OWN_ORIGIN: &str = "http://127.0.0.1:5173";
 const TOKEN: [u8; 32] = [7; 32];
 
 fn state(pool: &PgPool, env: &str) -> AppState {
-    // Production does not start without the mail keys. They go in only there:
-    // a key is a mailer that sends to Resend, and no test reaches Resend.
+    // Production does not start without the mail keys, nor without the Google
+    // client ID. They go in only there: a mail key is a mailer that sends to
+    // Resend, and no test reaches Resend. The client ID is a public string.
     let mail_keys = env == "production";
     AppState {
         config: Config::from_lookup(|key| match key {
@@ -32,6 +33,9 @@ fn state(pool: &PgPool, env: &str) -> AppState {
             "LEADBUZZ_ENV" => Some(env.to_owned()),
             "LEADBUZZ_RESEND_API_KEY" => mail_keys.then(|| "re_test_key".to_owned()),
             "LEADBUZZ_EMAIL_FROM" => mail_keys.then(|| "leadbuzz <noreply@example.com>".to_owned()),
+            "LEADBUZZ_GOOGLE_CLIENT_ID" => {
+                mail_keys.then(|| "123456789012-abc.apps.googleusercontent.com".to_owned())
+            }
             _ => None,
         })
         .expect("test config loads"),
