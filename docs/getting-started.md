@@ -41,6 +41,8 @@ cp .env.example .env
 
 `.env` needs every required key, which `.env.example` already holds: `LEADBUZZ_DATABASE_URL` and `LEADBUZZ_PUBLIC_ORIGIN`. In development the public origin is the Vite dev server's, `http://127.0.0.1:5173`: that is the origin the browser is on, and Vite proxies `/api` from there to the Rust server. See [Configuration](configuration.md) for every supported key, default, and validation rule. Never commit `.env`.
 
+Sign-in needs no key in development. Without `LEADBUZZ_GOOGLE_CLIENT_ID`, Google sign-in is off: the sign-in page shows the email form alone. Without `LEADBUZZ_RESEND_API_KEY` and `LEADBUZZ_EMAIL_FROM`, the sign-in mail is not sent but written to the server's log. [Sign-in](sign-in.md) walks through a local sign-in, and through the setup production needs.
+
 ## 4. Install frontend dependencies and run in development
 
 Install locked frontend dependencies once, then start both servers:

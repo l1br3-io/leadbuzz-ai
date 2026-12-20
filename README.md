@@ -47,4 +47,5 @@ just check
 
 - [Getting started](docs/getting-started.md): full local setup, `.env`, database, commands, and repository layout.
 - [Configuration](docs/configuration.md): every environment variable, default value, and validation rule.
+- [Sign-in](docs/sign-in.md): the two ways a seller signs in, how to try it locally, and how to set up Google and Resend for production.
 - [Deploying](docs/deploy.md): provisioning the server, deploying, the server report, rolling back, backups, and the restore runbook.
