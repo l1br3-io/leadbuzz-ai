@@ -1,5 +1,6 @@
 //! The module's tests: its pure pieces (the client address, the limiter, the
-//! cookie), and its tables on a scratch database (sellers and sessions).
+//! cookie, the sign-in link), and its tables on a scratch database (sellers,
+//! sessions, and link tokens).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use axum::routing::get;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -21,10 +22,15 @@ use ts_rs::{Config, TS};
 use uuid::Uuid;
 
 use super::client_ip::{ClientIp, client_ip};
+use super::magic_link::{
+    self, LinkRequested, MagicLinkRequest, link, link_mail, normalize_email, safe_next,
+};
+use super::mailer::{LogMailer, Mailer};
 use super::rate_limit::{FakeClock, RateLimiter};
 use super::seller::{self, Seller};
 use super::session::{self, Session, cleared_cookie, cookie, token_from};
 use crate::AppError;
+use crate::config::Env;
 use crate::health::types_export_dir;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -554,29 +560,41 @@ impl Drop for TempDir {
     }
 }
 
+/// Every type the module exports for the client: its file, and how it is written.
+fn exported_types() -> Vec<(&'static str, fn(&Config) -> Result<(), ts_rs::ExportError>)> {
+    vec![
+        ("Seller", Seller::export),
+        ("MagicLinkRequest", MagicLinkRequest::export),
+        ("LinkRequested", LinkRequested::export),
+    ]
+}
+
 #[test]
-fn seller_typescript_binding_matches_rust_type() -> Result<(), Box<dyn std::error::Error>> {
+fn typescript_bindings_match_the_rust_types() -> Result<(), Box<dyn std::error::Error>> {
     let tmp =
         TempDir(std::env::temp_dir().join(format!("leadbuzz-ts-identity-{}", Uuid::now_v7())));
     std::fs::create_dir_all(&tmp.0)?;
+    let config = Config::new().with_out_dir(&tmp.0);
 
-    Seller::export(&Config::new().with_out_dir(&tmp.0))?;
+    for (name, export) in exported_types() {
+        export(&config)?;
 
-    let committed_path = types_export_dir().join("Seller.ts");
-    let committed = std::fs::read_to_string(&committed_path).unwrap_or_else(|err| {
-        panic!(
-            "missing generated binding {}; run `just types` ({err})",
+        let committed_path = types_export_dir().join(format!("{name}.ts"));
+        let committed = std::fs::read_to_string(&committed_path).unwrap_or_else(|err| {
+            panic!(
+                "missing generated binding {}; run `just types` ({err})",
+                committed_path.display()
+            )
+        });
+        let generated = std::fs::read_to_string(tmp.0.join(format!("{name}.ts")))?;
+
+        assert_eq!(
+            committed,
+            generated,
+            "{} is out of date with {name} under server/src/identity; run `just types`",
             committed_path.display()
-        )
-    });
-    let generated = std::fs::read_to_string(tmp.0.join("Seller.ts"))?;
-
-    assert_eq!(
-        committed,
-        generated,
-        "{} is out of date with Seller in server/src/identity/seller.rs; run `just types`",
-        committed_path.display()
-    );
+        );
+    }
     Ok(())
 }
 
@@ -585,6 +603,174 @@ fn seller_typescript_binding_matches_rust_type() -> Result<(), Box<dyn std::erro
 fn export_typescript_bindings() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = types_export_dir();
     std::fs::create_dir_all(&out_dir)?;
-    Seller::export(&Config::new().with_out_dir(&out_dir))?;
+    let config = Config::new().with_out_dir(&out_dir);
+
+    for (_, export) in exported_types() {
+        export(&config)?;
+    }
     Ok(())
+}
+
+// ---- Sign-in links ----
+
+const LINK: &str = "https://leadbuzz.example/sign-in?token=tok";
+
+#[test]
+fn an_email_is_trimmed_and_lowercased() {
+    let email = normalize_email("  Ada@Example.COM\n").expect("a plausible address");
+
+    assert_eq!(email, "ada@example.com");
+}
+
+#[test]
+fn an_implausible_email_is_refused() {
+    for value in [
+        "",
+        "   ",
+        "ada",
+        "ada@",
+        "@example.com",
+        "ada@@example.com",
+        "ada @example.com",
+        "ada@localhost",
+        "ada@example..com",
+    ] {
+        let err = normalize_email(value).expect_err("must be refused");
+
+        assert!(matches!(err, AppError::Validation(_)), "{value:?}: {err:?}");
+    }
+}
+
+#[test]
+fn only_a_safe_path_is_kept_as_next() {
+    let longest = format!("/{}", "a".repeat(199));
+
+    assert_eq!(
+        safe_next(Some("/leads?status=new")),
+        Some("/leads?status=new")
+    );
+    assert_eq!(safe_next(Some("/")), Some("/"));
+    assert_eq!(safe_next(Some(&longest)), Some(longest.as_str()));
+
+    // A second slash, in either direction a browser reads it, leaves the origin.
+    let too_long = format!("/{}", "a".repeat(200));
+    for value in [
+        None,
+        Some(""),
+        Some("leads"),
+        Some("https://evil.example/"),
+        Some("//evil.example/"),
+        Some("/\\evil.example/"),
+        Some(too_long.as_str()),
+    ] {
+        assert_eq!(safe_next(value), None, "{value:?}");
+    }
+}
+
+#[test]
+fn the_link_carries_the_token_and_a_kept_next() {
+    assert_eq!(
+        link("https://leadbuzz.example", "tok", None),
+        "https://leadbuzz.example/sign-in?token=tok"
+    );
+    // The next path is encoded, so its own `?` and `&` stay inside the value.
+    assert_eq!(
+        link("https://leadbuzz.example", "tok", Some("/leads?x=1&y=2")),
+        "https://leadbuzz.example/sign-in?token=tok&next=%2Fleads%3Fx%3D1%26y%3D2"
+    );
+}
+
+#[test]
+fn the_mail_says_how_long_the_link_lives_and_that_it_works_once() {
+    let mail = link_mail("ada@example.com", LINK, Duration::from_mins(10));
+
+    assert_eq!(mail.to, "ada@example.com");
+    assert!(mail.text.contains(LINK), "{}", mail.text);
+    assert!(
+        mail.text.contains("expires in 10 minutes and works once"),
+        "{}",
+        mail.text
+    );
+
+    let mail = link_mail("ada@example.com", LINK, Duration::from_mins(1));
+
+    assert!(
+        mail.text.contains("expires in 1 minute and works once"),
+        "{}",
+        mail.text
+    );
+}
+
+#[tokio::test]
+async fn the_log_mailer_sends_in_development_only() {
+    let mail = link_mail("ada@example.com", LINK, Duration::from_mins(10));
+
+    LogMailer::new(Env::Development)
+        .send(&mail)
+        .await
+        .expect("development writes the mail to the log");
+    assert!(
+        LogMailer::new(Env::Production).send(&mail).await.is_err(),
+        "a link never reaches a production log"
+    );
+}
+
+#[sqlx::test]
+async fn a_link_token_is_stored_as_its_hash(pool: PgPool) {
+    let mut conn = pool.acquire().await.expect("a connection");
+    let before = Utc::now();
+
+    let token = magic_link::issue(&mut conn, "ada@example.com", Some("/leads"), MINUTE)
+        .await
+        .expect("a token");
+
+    let row = sqlx::query_as::<_, (Vec<u8>, String, Option<String>, DateTime<Utc>)>(
+        "SELECT token_hash, email, next, expires_at FROM sign_in_tokens",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the row");
+    let bytes = URL_SAFE_NO_PAD
+        .decode(&token)
+        .expect("the token is base64url");
+
+    assert_eq!(bytes.len(), 32);
+    assert_eq!(row.0, Sha256::digest(&bytes[..]).to_vec());
+    assert_eq!(row.1, "ada@example.com");
+    assert_eq!(row.2.as_deref(), Some("/leads"));
+    let ttl = row.3 - before;
+    assert!(
+        TimeDelta::minutes(1) <= ttl && ttl <= TimeDelta::minutes(1) + TimeDelta::seconds(5),
+        "{ttl}"
+    );
+}
+
+#[sqlx::test]
+async fn expired_link_tokens_go_when_the_table_is_written(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO sign_in_tokens (id, email, token_hash, expires_at)
+         VALUES ($1, 'old@example.com', $2, now() - interval '1 second')",
+    )
+    .bind(Uuid::now_v7())
+    .bind([0u8; 32].as_slice())
+    .execute(&pool)
+    .await
+    .expect("an expired row");
+
+    let mut conn = pool.acquire().await.expect("a connection");
+    magic_link::issue(&mut conn, "ada@example.com", None, MINUTE)
+        .await
+        .expect("a token");
+
+    let expired: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sign_in_tokens WHERE expires_at < now()")
+            .fetch_one(&pool)
+            .await
+            .expect("counted");
+    assert_eq!(expired, 0, "the expired row is still there");
+    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM sign_in_tokens")
+        .fetch_one(&pool)
+        .await
+        .expect("counted");
+    assert_eq!(live, 1, "only the fresh token is left");
 }

@@ -2,6 +2,8 @@
 
 pub mod auth;
 pub mod client_ip;
+pub mod magic_link;
+pub mod mailer;
 pub mod origin;
 pub mod rate_limit;
 pub mod seller;
@@ -9,17 +11,46 @@ pub mod session;
 
 pub use seller::{Seller, get_seller};
 
+use std::sync::Arc;
+
+use axum::Extension;
 use axum::Router;
 use axum::routing::{get, post};
 
+use mailer::{LogMailer, Mailer};
+use rate_limit::RateLimiter;
+
 use crate::AppState;
+use crate::config::Config;
+
+/// The module's own collaborators. They ride as `Extension`s on the module's
+/// router, so `AppState` stays what `foundation` defined and a test builds
+/// the router with its own.
+pub struct Services {
+    pub limiter: Arc<RateLimiter>,
+    pub mailer: Arc<dyn Mailer>,
+}
+
+impl Services {
+    /// The services the binary runs with for `config`.
+    pub fn new(config: &Config) -> Self {
+        Self {
+            limiter: Arc::new(RateLimiter::new()),
+            mailer: Arc::new(LogMailer::new(config.env)),
+        }
+    }
+}
 
 /// The module's routes, as the `/api` router mounts them: `/me`, the
-/// signed-in seller, and `/auth/logout`.
-pub fn routes() -> Router<AppState> {
+/// signed-in seller; `/auth/logout`; and `/auth/magic-link`, which asks for
+/// a sign-in link.
+pub fn routes(services: Services) -> Router<AppState> {
     Router::new()
         .route("/me", get(seller::me))
         .route("/auth/logout", post(session::logout))
+        .route("/auth/magic-link", post(magic_link::request))
+        .layer(Extension(services.limiter))
+        .layer(Extension(services.mailer))
 }
 
 #[cfg(test)]

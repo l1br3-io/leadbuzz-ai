@@ -20,7 +20,7 @@ use crate::config::{Config, Env};
 /// The cookie a session rides in.
 pub const COOKIE_NAME: &str = "leadbuzz_session";
 
-/// How many random bytes a session token is made of.
+/// How many random bytes a token is made of: a session's, and a link's.
 const TOKEN_BYTES: usize = 32;
 
 /// A session, as a signed-in request carries it.
@@ -37,9 +37,7 @@ pub async fn start(
     seller_id: Uuid,
     ttl: Duration,
 ) -> Result<String, AppError> {
-    let mut bytes = [0u8; TOKEN_BYTES];
-    getrandom::fill(&mut bytes)
-        .map_err(|err| AppError::Internal(format!("random bytes were not available: {err}")))?;
+    let bytes = random_bytes()?;
     let hash = Sha256::digest(bytes);
     sqlx::query!(
         "INSERT INTO sessions (id, seller_id, token_hash, expires_at)
@@ -53,6 +51,14 @@ pub async fn start(
     .execute(db)
     .await?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// 32 bytes from the operating system, as every token is made of.
+pub(super) fn random_bytes() -> Result<[u8; TOKEN_BYTES], AppError> {
+    let mut bytes = [0u8; TOKEN_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| AppError::Internal(format!("random bytes were not available: {err}")))?;
+    Ok(bytes)
 }
 
 /// The session a token belongs to, while it has not expired. `token_hash` is

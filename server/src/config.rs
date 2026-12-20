@@ -8,6 +8,9 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyRequirement {
     Required,
+    /// Required when `LEADBUZZ_ENV` is `production`. Without it in
+    /// development, the feature it configures is off or a stand-in is used.
+    RequiredInProduction,
     Optional(&'static str),
 }
 
@@ -30,6 +33,16 @@ pub const KEYS: &[ConfigKey] = &[
         meaning: "The origin the app is served from, as scheme://host[:port]",
     },
     ConfigKey {
+        name: "LEADBUZZ_RESEND_API_KEY",
+        requirement: KeyRequirement::RequiredInProduction,
+        meaning: "Resend API key",
+    },
+    ConfigKey {
+        name: "LEADBUZZ_EMAIL_FROM",
+        requirement: KeyRequirement::RequiredInProduction,
+        meaning: "The address sign-in mail is sent from",
+    },
+    ConfigKey {
         name: "LEADBUZZ_BIND_ADDR",
         requirement: KeyRequirement::Optional("127.0.0.1:8080"),
         meaning: "Where the API and PWA listen",
@@ -38,6 +51,11 @@ pub const KEYS: &[ConfigKey] = &[
         name: "LEADBUZZ_SESSION_TTL_HOURS",
         requirement: KeyRequirement::Optional("720"),
         meaning: "Session lifetime",
+    },
+    ConfigKey {
+        name: "LEADBUZZ_MAGIC_LINK_TTL_MINUTES",
+        requirement: KeyRequirement::Optional("10"),
+        meaning: "Sign-in link lifetime, never above 10 minutes",
     },
     ConfigKey {
         name: "LEADBUZZ_ENV",
@@ -132,11 +150,17 @@ impl FromStr for PublicOrigin {
 pub struct Config {
     pub database_url: String,
     pub public_origin: PublicOrigin,
+    /// Resend's API key, in production and wherever else it is set.
+    pub resend_api_key: Option<String>,
+    /// The address sign-in mail is sent from, as `name <address>`.
+    pub email_from: Option<String>,
     pub bind_addr: SocketAddr,
     pub env: Env,
     pub log_format: LogFormat,
     /// How long a session lasts, and how long its cookie is kept.
     pub session_ttl: Duration,
+    /// How long a sign-in link lasts.
+    pub magic_link_ttl: Duration,
 }
 
 impl fmt::Debug for Config {
@@ -144,10 +168,16 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("database_url", &"[REDACTED]")
             .field("public_origin", &self.public_origin)
+            .field(
+                "resend_api_key",
+                &self.resend_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("email_from", &self.email_from)
             .field("bind_addr", &self.bind_addr)
             .field("env", &self.env)
             .field("log_format", &self.log_format)
             .field("session_ttl", &self.session_ttl)
+            .field("magic_link_ttl", &self.magic_link_ttl)
             .finish()
     }
 }
@@ -174,7 +204,7 @@ fn default_for(key: &'static str) -> &'static str {
         .find(|k| k.name == key)
         .and_then(|k| match k.requirement {
             KeyRequirement::Optional(default) => Some(default),
-            KeyRequirement::Required => None,
+            KeyRequirement::Required | KeyRequirement::RequiredInProduction => None,
         })
         .expect("optional key must declare a default in KEYS")
 }
@@ -290,6 +320,42 @@ fn parse_session_ttl(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_hours(u64::from(hours)))
 }
 
+/// The longest a sign-in link may last, in minutes.
+const MAX_MAGIC_LINK_MINUTES: u32 = 10;
+
+/// Accepts a whole number of minutes, from one to ten.
+fn parse_magic_link_ttl(raw: &str) -> Result<Duration, String> {
+    let minutes = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "must be a whole number of minutes".to_owned())?;
+    if minutes == 0 {
+        return Err("a link must last at least a minute".to_owned());
+    }
+    if minutes > MAX_MAGIC_LINK_MINUTES {
+        return Err(format!(
+            "a link may not last more than {MAX_MAGIC_LINK_MINUTES} minutes"
+        ));
+    }
+    Ok(Duration::from_mins(u64::from(minutes)))
+}
+
+/// Reads a key production cannot start without, and development can. A blank
+/// value counts as none.
+fn production_required(
+    lookup: &impl Fn(&str) -> Option<String>,
+    key: &'static str,
+    env: Env,
+) -> Result<Option<String>, ConfigError> {
+    let value = lookup(key)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    match (value, env) {
+        (None, Env::Production) => Err(ConfigError::MissingVar { key }),
+        (value, _) => Ok(value),
+    }
+}
+
 fn parse_port(port: &str) -> Result<u16, String> {
     let port = port
         .parse::<u16>()
@@ -371,13 +437,29 @@ impl Config {
                 reason,
             })?;
 
+        let magic_ttl_raw = lookup("LEADBUZZ_MAGIC_LINK_TTL_MINUTES")
+            .unwrap_or_else(|| default_for("LEADBUZZ_MAGIC_LINK_TTL_MINUTES").to_owned());
+        let magic_link_ttl =
+            parse_magic_link_ttl(&magic_ttl_raw).map_err(|reason| ConfigError::InvalidVar {
+                key: "LEADBUZZ_MAGIC_LINK_TTL_MINUTES",
+                value: magic_ttl_raw,
+                reason,
+            })?;
+
+        // The mail keys are production's to insist on.
+        let resend_api_key = production_required(&lookup, "LEADBUZZ_RESEND_API_KEY", env)?;
+        let email_from = production_required(&lookup, "LEADBUZZ_EMAIL_FROM", env)?;
+
         Ok(Self {
             database_url,
             public_origin,
+            resend_api_key,
+            email_from,
             bind_addr,
             env,
             log_format,
             session_ttl,
+            magic_link_ttl,
         })
     }
 }
@@ -548,6 +630,9 @@ mod tests {
         assert_eq!(cfg.env, Env::Development);
         assert_eq!(cfg.log_format, LogFormat::Pretty);
         assert_eq!(cfg.session_ttl, Duration::from_hours(720));
+        assert_eq!(cfg.magic_link_ttl, Duration::from_mins(10));
+        assert_eq!(cfg.resend_api_key, None);
+        assert_eq!(cfg.email_from, None);
     }
 
     #[test]
@@ -628,6 +713,105 @@ mod tests {
     }
 
     #[test]
+    fn magic_link_ttl_is_read_in_whole_minutes() {
+        let cfg = Config::from_lookup(lookup_from(&[
+            ("LEADBUZZ_DATABASE_URL", "postgres:///leadbuzz_dev"),
+            ("LEADBUZZ_PUBLIC_ORIGIN", "http://127.0.0.1:5173"),
+            ("LEADBUZZ_MAGIC_LINK_TTL_MINUTES", " 7 "),
+        ]))
+        .expect("a whole number of minutes loads");
+
+        assert_eq!(cfg.magic_link_ttl, Duration::from_mins(7));
+    }
+
+    #[test]
+    fn a_magic_link_ttl_outside_one_to_ten_minutes_is_refused() {
+        for value in ["11", "60", "0", "-1", "1.5", "day", ""] {
+            let err = load_magic_link_ttl(value).expect_err("must be refused");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("LEADBUZZ_MAGIC_LINK_TTL_MINUTES"),
+                "{value:?}: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("({value})")),
+                "the bad value is not named: {msg}"
+            );
+        }
+    }
+
+    fn load_magic_link_ttl(value: &str) -> Result<Config, ConfigError> {
+        Config::from_lookup(|key| match key {
+            "LEADBUZZ_MAGIC_LINK_TTL_MINUTES" => Some(value.to_owned()),
+            _ => REQUIRED
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned()),
+        })
+    }
+
+    /// Loads in `env` with every key but `missing`, which reads as `None`.
+    fn load_in(env: &str, missing: &'static str) -> Result<Config, ConfigError> {
+        Config::from_lookup(|key| match key {
+            "LEADBUZZ_ENV" => Some(env.to_owned()),
+            key if key == missing => None,
+            "LEADBUZZ_RESEND_API_KEY" => Some("re_test_key".to_owned()),
+            "LEADBUZZ_EMAIL_FROM" => Some("leadbuzz <noreply@example.com>".to_owned()),
+            _ => REQUIRED
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned()),
+        })
+    }
+
+    #[test]
+    fn in_production_a_missing_resend_key_or_from_address_fails_and_names_it() {
+        for key in ["LEADBUZZ_RESEND_API_KEY", "LEADBUZZ_EMAIL_FROM"] {
+            let err = load_in("production", key).expect_err("production must not start without it");
+
+            assert_eq!(err, ConfigError::MissingVar { key });
+        }
+        load_in("production", "").expect("production starts once both are set");
+    }
+
+    #[test]
+    fn in_production_a_blank_resend_key_or_from_address_counts_as_missing() {
+        for (key, blank) in [
+            ("LEADBUZZ_RESEND_API_KEY", "   "),
+            ("LEADBUZZ_EMAIL_FROM", ""),
+        ] {
+            let err = Config::from_lookup(|k| match k {
+                "LEADBUZZ_ENV" => Some("production".to_owned()),
+                other if other == key => Some(blank.to_owned()),
+                "LEADBUZZ_RESEND_API_KEY" => Some("re_test_key".to_owned()),
+                "LEADBUZZ_EMAIL_FROM" => Some("leadbuzz <noreply@example.com>".to_owned()),
+                _ => REQUIRED
+                    .iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, value)| (*value).to_owned()),
+            })
+            .expect_err("a blank value is no value");
+
+            assert_eq!(err, ConfigError::MissingVar { key }, "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn the_mail_keys_are_read_as_given_and_the_key_stays_out_of_debug() {
+        let cfg = load_in("development", "").expect("development starts without them");
+
+        assert_eq!(cfg.resend_api_key.as_deref(), Some("re_test_key"));
+        assert_eq!(
+            cfg.email_from.as_deref(),
+            Some("leadbuzz <noreply@example.com>")
+        );
+        assert!(
+            !format!("{cfg:?}").contains("re_test_key"),
+            "the key leaked"
+        );
+    }
+
+    #[test]
     fn invalid_database_url_names_key_without_leaking_credentials() {
         let err = Config::from_lookup(lookup_from(&[(
             "LEADBUZZ_DATABASE_URL",
@@ -697,8 +881,35 @@ mod tests {
                             assert_eq!(cfg.session_ttl, Duration::from_hours(720));
                             assert_eq!(default, "720");
                         }
+                        "LEADBUZZ_MAGIC_LINK_TTL_MINUTES" => {
+                            assert_eq!(cfg.magic_link_ttl, Duration::from_mins(10));
+                            assert_eq!(default, "10");
+                        }
                         other => panic!("untested optional key in contract test: {other}"),
                     }
+                }
+                KeyRequirement::RequiredInProduction => {
+                    // Development starts without it; production does not, and names it.
+                    Config::from_lookup(|k| minimal.get(k).cloned())
+                        .expect("development starts without a production-only key");
+                    let in_production = Config::from_lookup(|k| match k {
+                        "LEADBUZZ_ENV" => Some("production".to_owned()),
+                        k if k == key.name => None,
+                        _ => minimal.get(k).cloned(),
+                    });
+                    assert!(
+                        matches!(in_production, Err(ConfigError::MissingVar { key: missing }) if missing == key.name),
+                        "production without {} should fail naming it",
+                        key.name
+                    );
+                    let sample = match key.name {
+                        "LEADBUZZ_RESEND_API_KEY" => "re_test_key",
+                        "LEADBUZZ_EMAIL_FROM" => "leadbuzz <noreply@example.com>",
+                        other => {
+                            panic!("untested production-required key in contract test: {other}")
+                        }
+                    };
+                    minimal.insert(key.name.to_owned(), sample.to_owned());
                 }
             }
         }

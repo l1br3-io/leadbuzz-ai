@@ -27,6 +27,9 @@ fn state(pool: &PgPool, env: &str) -> AppState {
             "LEADBUZZ_DATABASE_URL" => Some("postgres:///leadbuzz_test".to_owned()),
             "LEADBUZZ_PUBLIC_ORIGIN" => Some(OWN_ORIGIN.to_owned()),
             "LEADBUZZ_ENV" => Some(env.to_owned()),
+            // Production does not start without the mail keys.
+            "LEADBUZZ_RESEND_API_KEY" => Some("re_test_key".to_owned()),
+            "LEADBUZZ_EMAIL_FROM" => Some("leadbuzz <noreply@example.com>".to_owned()),
             _ => None,
         })
         .expect("test config loads"),
