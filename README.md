@@ -14,6 +14,8 @@ leadbuzz is a mobile-first lead CRM for solo sellers in SEA and Europe that capt
 | `sqlx-cli` 0.9+ | `cargo sqlx --version` | Offline query metadata and migrations |
 | PostgreSQL 18 (running locally) | `psql --version` | Local dev database and isolated test DBs |
 | Playwright Chromium (for `just e2e`) | `pnpm --dir web exec playwright --version` | One-time browser install: `pnpm --dir web exec playwright install chromium` |
+| `rclone` (for `scripts/check-deploy.sh`) | `rclone version` | Install on Ubuntu 24.04: `sudo apt install rclone`. See [Deploying](docs/deploy.md). |
+| `shellcheck` (lints the shell scripts, as CI does) | `shellcheck --version` | Install on Ubuntu 24.04: `sudo apt install shellcheck` |
 
 ## Local Postgres setup
 
@@ -45,3 +47,4 @@ just check
 
 - [Getting started](docs/getting-started.md): full local setup, `.env`, database, commands, and repository layout.
 - [Configuration](docs/configuration.md): every environment variable, default value, and validation rule.
+- [Deploying](docs/deploy.md): provisioning the server, deploying, the server report, rolling back, backups, and the restore runbook.

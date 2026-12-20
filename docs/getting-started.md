@@ -89,8 +89,18 @@ cd server && DATABASE_URL="postgres:///leadbuzz_dev?host=/var/run/postgresql" ca
 ├── README.md              overview, quick start, and documentation index
 ├── justfile               build, dev, migration, and verification recipes
 ├── .env.example           template for local .env configuration
+├── deploy.env.example     template for deploy.env, which names the server (gitignored)
+├── deploy/                everything that runs on the server
+│   ├── leadbuzz.service   the app's systemd unit
+│   ├── leadbuzz-backup.service, leadbuzz-backup.timer   the nightly backup
+│   ├── Caddyfile.template the site block, with __DOMAIN__ to substitute
+│   ├── remote-install.sh  on the server: install files, swap the binary, roll back
+│   ├── backup.sh          dump, copy offsite, prune, ping
+│   └── restore-check.sh   restore the newest dump into a scratch database and compare
 ├── docs/                  user and developer documentation
-├── scripts/               helper scripts for gates and PWA icons
+├── scripts/               helper scripts for gates, PWA icons, and deploying
+│   ├── deploy.sh          `just deploy` and `just deploy-check`
+│   └── check-deploy.sh    self-test of the deploy, backup, and restore scripts
 ├── server/                single Rust crate and binary
 │   ├── Cargo.toml         crate manifest and lint settings
 │   ├── build.rs           ensures web/dist/ exists for rust-embed
