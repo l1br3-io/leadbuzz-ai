@@ -1,20 +1,12 @@
 import { createBrowserRouter, Link } from "react-router-dom";
-
-export function HomeView() {
-  return (
-    <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center gap-4 px-6 py-12">
-      <h1 className="font-semibold text-3xl tracking-tight">leadbuzz</h1>
-      <p className="text-neutral-600 text-sm">
-        Service shell is running. Sign-in and lead inbox arrive in later
-        modules.
-      </p>
-    </main>
-  );
-}
+import { Page } from "../components/Page";
+import { SignInPage } from "../identity/SignInPage";
+import { HomeView } from "./Home";
+import { RequireSeller } from "./RequireSeller";
 
 export function NotFoundView() {
   return (
-    <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center gap-4 px-6 py-12">
+    <Page>
       <h1 className="font-semibold text-2xl tracking-tight">Page not found</h1>
       <p className="text-neutral-600 text-sm">No route matches this address.</p>
       <Link
@@ -23,15 +15,39 @@ export function NotFoundView() {
       >
         Back to home
       </Link>
-    </main>
+    </Page>
   );
 }
 
+/** `/settings`: the account page's frame. Its sections arrive with the
+ * modules that own them. */
+export function SettingsView() {
+  return (
+    <Page>
+      <h1 className="font-semibold text-2xl tracking-tight">Settings</h1>
+      <p className="text-neutral-600 text-sm">
+        The account is managed from here.
+      </p>
+    </Page>
+  );
+}
+
+/** `/` and `/sign-in` are anyone's; every other page hangs from
+ * `RequireSeller`. */
 export function createAppRouter() {
   return createBrowserRouter([
     {
       path: "/",
       element: <HomeView />,
+    },
+    {
+      path: "/sign-in",
+      element: <SignInPage />,
+    },
+    {
+      path: "/settings",
+      element: <RequireSeller />,
+      children: [{ index: true, element: <SettingsView /> }],
     },
     {
       path: "*",
