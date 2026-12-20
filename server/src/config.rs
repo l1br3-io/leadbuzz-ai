@@ -1,6 +1,7 @@
 use std::fmt;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::str::FromStr;
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -32,6 +33,11 @@ pub const KEYS: &[ConfigKey] = &[
         name: "LEADBUZZ_BIND_ADDR",
         requirement: KeyRequirement::Optional("127.0.0.1:8080"),
         meaning: "Where the API and PWA listen",
+    },
+    ConfigKey {
+        name: "LEADBUZZ_SESSION_TTL_HOURS",
+        requirement: KeyRequirement::Optional("720"),
+        meaning: "Session lifetime",
     },
     ConfigKey {
         name: "LEADBUZZ_ENV",
@@ -129,6 +135,8 @@ pub struct Config {
     pub bind_addr: SocketAddr,
     pub env: Env,
     pub log_format: LogFormat,
+    /// How long a session lasts, and how long its cookie is kept.
+    pub session_ttl: Duration,
 }
 
 impl fmt::Debug for Config {
@@ -139,6 +147,7 @@ impl fmt::Debug for Config {
             .field("bind_addr", &self.bind_addr)
             .field("env", &self.env)
             .field("log_format", &self.log_format)
+            .field("session_ttl", &self.session_ttl)
             .finish()
     }
 }
@@ -269,6 +278,18 @@ fn split_authority(authority: &str) -> Result<(String, Option<u16>), String> {
     Ok((host.to_ascii_lowercase(), port))
 }
 
+/// Accepts a whole number of hours, at least one.
+fn parse_session_ttl(raw: &str) -> Result<Duration, String> {
+    let hours = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "must be a whole number of hours".to_owned())?;
+    if hours == 0 {
+        return Err("a session must last at least an hour".to_owned());
+    }
+    Ok(Duration::from_hours(u64::from(hours)))
+}
+
 fn parse_port(port: &str) -> Result<u16, String> {
     let port = port
         .parse::<u16>()
@@ -341,12 +362,22 @@ impl Config {
                     reason,
                 })?;
 
+        let ttl_raw = lookup("LEADBUZZ_SESSION_TTL_HOURS")
+            .unwrap_or_else(|| default_for("LEADBUZZ_SESSION_TTL_HOURS").to_owned());
+        let session_ttl =
+            parse_session_ttl(&ttl_raw).map_err(|reason| ConfigError::InvalidVar {
+                key: "LEADBUZZ_SESSION_TTL_HOURS",
+                value: ttl_raw,
+                reason,
+            })?;
+
         Ok(Self {
             database_url,
             public_origin,
             bind_addr,
             env,
             log_format,
+            session_ttl,
         })
     }
 }
@@ -355,6 +386,7 @@ impl Config {
 mod tests {
     use std::collections::HashMap;
     use std::path::Path;
+    use std::time::Duration;
 
     use super::*;
 
@@ -515,6 +547,7 @@ mod tests {
         );
         assert_eq!(cfg.env, Env::Development);
         assert_eq!(cfg.log_format, LogFormat::Pretty);
+        assert_eq!(cfg.session_ttl, Duration::from_hours(720));
     }
 
     #[test]
@@ -554,6 +587,44 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("LEADBUZZ_LOG_FORMAT"), "missing key in: {msg}");
         assert!(msg.contains("xml"), "missing value in: {msg}");
+    }
+
+    #[test]
+    fn session_ttl_is_read_in_whole_hours() {
+        let cfg = Config::from_lookup(lookup_from(&[
+            ("LEADBUZZ_DATABASE_URL", "postgres:///leadbuzz_dev"),
+            ("LEADBUZZ_PUBLIC_ORIGIN", "http://127.0.0.1:5173"),
+            ("LEADBUZZ_SESSION_TTL_HOURS", " 48 "),
+        ]))
+        .expect("a whole number of hours loads");
+
+        assert_eq!(cfg.session_ttl, Duration::from_hours(48));
+    }
+
+    #[test]
+    fn an_invalid_session_ttl_names_key_and_bad_value() {
+        for value in ["day", "0", "-1", "1.5", ""] {
+            let err = load_session_ttl(value).expect_err("must be refused");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("LEADBUZZ_SESSION_TTL_HOURS"),
+                "{value:?}: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("({value})")),
+                "the bad value is not named: {msg}"
+            );
+        }
+    }
+
+    fn load_session_ttl(value: &str) -> Result<Config, ConfigError> {
+        Config::from_lookup(|key| match key {
+            "LEADBUZZ_SESSION_TTL_HOURS" => Some(value.to_owned()),
+            _ => REQUIRED
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned()),
+        })
     }
 
     #[test]
@@ -622,6 +693,10 @@ mod tests {
                         "LEADBUZZ_BIND_ADDR" => assert_eq!(cfg.bind_addr.to_string(), default),
                         "LEADBUZZ_ENV" => assert_eq!(cfg.env.as_str(), default),
                         "LEADBUZZ_LOG_FORMAT" => assert_eq!(cfg.log_format.as_str(), default),
+                        "LEADBUZZ_SESSION_TTL_HOURS" => {
+                            assert_eq!(cfg.session_ttl, Duration::from_hours(720));
+                            assert_eq!(default, "720");
+                        }
                         other => panic!("untested optional key in contract test: {other}"),
                     }
                 }

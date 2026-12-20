@@ -25,7 +25,8 @@ pub struct AppState {
 /// Builds the app the binary serves: the API under `/api`, `/healthz`, and
 /// the PWA.
 pub fn router(state: AppState) -> Router {
-    let api = api_router(&state, Router::new());
+    let modules = Router::new().merge(identity::routes());
+    let api = api_router(&state, modules);
     web::router_with_assets(state, Arc::new(web::EmbeddedAssets::new()), api)
 }
 
