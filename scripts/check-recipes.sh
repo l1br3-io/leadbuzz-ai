@@ -273,4 +273,117 @@ printf '# Guide\n\nSee [target](../target.md#section) and [home](../../README.md
 node "$docs_tmp/scripts/docs-check.mjs" >/dev/null 2>&1 || fail "docs-check should pass when all relative links resolve"
 pass "docs-check relative links and images"
 
+# 12. scripts/e2e-pg-env.sh: psql's connection variables, from DATABASE_URL
+pg_env_script="$repo_root/scripts/e2e-pg-env.sh"
+[[ -x "$pg_env_script" ]] || fail "scripts/e2e-pg-env.sh missing or not executable"
+
+# (p) Run directly, the script prints what it derives, in this order and on one
+# line. What the URL leaves out is left out, so psql keeps its default for it.
+assert_eq "$(DATABASE_URL='postgres://user:secret@db.example:5432/postgres' "$pg_env_script")" \
+    "PGHOST=db.example PGPORT=5432 PGUSER=user PGPASSWORD=secret" "the derivation of a URL with everything named"
+assert_eq "$(DATABASE_URL='postgres://user@db.example/postgres' "$pg_env_script")" \
+    "PGHOST=db.example PGUSER=user" "a URL without a password or port leaves both to psql's defaults"
+assert_eq "$(env -u DATABASE_URL "$pg_env_script")" "" "an unset DATABASE_URL prints nothing"
+assert_eq "$(DATABASE_URL='postgres:///leadbuzz_dev?host=/var/run/postgresql' "$pg_env_script")" \
+    "PGHOST=/var/run/postgresql" "the dev machine's socket URL"
+assert_eq "$(DATABASE_URL='postgresql://user:p%40ss%3Aword@[::1]:5433/postgres' "$pg_env_script")" \
+    "PGHOST=::1 PGPORT=5433 PGUSER=user PGPASSWORD=p@ss:word" "the other scheme, an IPv6 address, and percent-encoding"
+assert_eq "$(DATABASE_URL='postgres://user@/postgres?host=db.example&port=5433&password=secret' "$pg_env_script")" \
+    "PGHOST=db.example PGPORT=5433 PGUSER=user PGPASSWORD=secret" "named parameters in the query"
+assert_eq "$(DATABASE_URL='postgres://user:secret@127.0.0.1:5999/postgres?host=/var/run/postgresql&user=other' "$pg_env_script")" \
+    "PGHOST=/var/run/postgresql PGPORT=5999 PGUSER=other PGPASSWORD=secret" "a named parameter overrides the authority and leaves the rest"
+
+# Sourced, as the e2e recipe sources it, under the recipe's own options, it
+# exports what it derives. With DATABASE_URL unset it changes nothing, and
+# sourcing it still ends well.
+sourced=$(DATABASE_URL='postgres://user:secret@db.example:5432/postgres' bash -c 'set -euo pipefail; source "$1"; env' _ "$pg_env_script" |
+    grep -E '^PG(HOST|PORT|USER|PASSWORD)=' | sort | tr '\n' ' ')
+assert_eq "$sourced" "PGHOST=db.example PGPASSWORD=secret PGPORT=5432 PGUSER=user " "sourced, it exports the variables"
+sourced=$(env -u DATABASE_URL bash -c 'set -euo pipefail; PGHOST=kept; source "$1"; echo "PGHOST=$PGHOST"' _ "$pg_env_script")
+assert_eq "$sourced" "PGHOST=kept" "sourced with DATABASE_URL unset, it changes nothing"
+if not_url=$(DATABASE_URL='host=/var/run/postgresql dbname=leadbuzz_dev' "$pg_env_script" 2>&1); then
+    fail "scripts/e2e-pg-env.sh must refuse a DATABASE_URL that is not a URL"
+fi
+assert_contains "$not_url" "DATABASE_URL" "the refusal names DATABASE_URL"
+
+# With --database, it prints that database's URL on DATABASE_URL's route: what
+# the server is started on. The query comes along, except a dbname parameter,
+# which libpq would prefer to the name in the path.
+assert_eq "$(DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/postgres' "$pg_env_script" --database leadbuzz_e2e_1)" \
+    "postgres://postgres:postgres@127.0.0.1:5432/leadbuzz_e2e_1" "the scratch URL keeps the server's route"
+assert_eq "$(DATABASE_URL='postgres://u:p@db.example:5432/postgres?sslmode=require' "$pg_env_script" --database leadbuzz_e2e_1)" \
+    "postgres://u:p@db.example:5432/leadbuzz_e2e_1?sslmode=require" "the scratch URL keeps the query"
+assert_eq "$(DATABASE_URL='postgres://postgres@127.0.0.1:5432/postgres?a=1&dbname=postgres&sslmode=require' "$pg_env_script" --database leadbuzz_e2e_1)" \
+    "postgres://postgres@127.0.0.1:5432/leadbuzz_e2e_1?a=1&sslmode=require" "a dbname parameter in the middle is dropped"
+assert_eq "$(DATABASE_URL='postgres://postgres@127.0.0.1:5432/postgres?dbname=postgres&sslmode=require' "$pg_env_script" --database leadbuzz_e2e_1)" \
+    "postgres://postgres@127.0.0.1:5432/leadbuzz_e2e_1?sslmode=require" "a dbname parameter at the start is dropped"
+assert_eq "$(DATABASE_URL='postgres://postgres@127.0.0.1:5432/postgres?sslmode=require&dbname=postgres' "$pg_env_script" --database leadbuzz_e2e_1)" \
+    "postgres://postgres@127.0.0.1:5432/leadbuzz_e2e_1?sslmode=require" "a dbname parameter at the end is dropped"
+assert_eq "$(DATABASE_URL='postgres://postgres@127.0.0.1:5432/postgres?dbname=postgres' "$pg_env_script" --database leadbuzz_e2e_1)" \
+    "postgres://postgres@127.0.0.1:5432/leadbuzz_e2e_1" "a query of nothing but dbname leaves no query"
+assert_eq "$(DATABASE_URL='postgres://[::1]/postgres' "$pg_env_script" --database leadbuzz_e2e_1)" \
+    "postgres://[::1]/leadbuzz_e2e_1" "an IPv6 host keeps its brackets"
+assert_eq "$(env -u DATABASE_URL "$pg_env_script" --database leadbuzz_e2e_1)" \
+    "postgres:///leadbuzz_e2e_1?host=/var/run/postgresql" "with DATABASE_URL unset, the dev machine's socket"
+if bad_arg=$("$pg_env_script" --database 2>&1); then
+    fail "scripts/e2e-pg-env.sh --database must refuse a missing database name"
+fi
+if bad_arg=$("$pg_env_script" --elsewhere 2>&1); then
+    fail "scripts/e2e-pg-env.sh must refuse an unknown argument"
+fi
+
+# The recipe sources it before its first psql, and takes the scratch URL from it.
+e2e_recipe=$(sed -n '/^e2e:$/,/^[a-z-]*:$/p' "$repo_root/justfile")
+assert_contains "$e2e_recipe" 'scripts/e2e-pg-env.sh --database "$scratch_db"' "the e2e recipe takes its scratch URL from scripts/e2e-pg-env.sh"
+assert_contains "$e2e_recipe" "source scripts/e2e-pg-env.sh" "the e2e recipe sources scripts/e2e-pg-env.sh"
+[[ "$e2e_recipe" =~ source\ scripts/e2e-pg-env.sh.*psql ]] || fail "the e2e recipe must source scripts/e2e-pg-env.sh before its first psql"
+pass "(p) scripts/e2e-pg-env.sh derives psql's connection variables from DATABASE_URL"
+
+# 13. .github/workflows/ci.yml: one job, the six steps of the spec
+workflow="$repo_root/.github/workflows/ci.yml"
+[[ -f "$workflow" ]] || fail ".github/workflows/ci.yml is missing"
+
+# (q) The workflow parses as YAML, runs on every push and every pull request,
+# and names what the spec's six steps name.
+workflow_facts=$(python3 - "$workflow" <<'PY'
+import sys, yaml
+
+doc = yaml.safe_load(open(sys.argv[1]))
+on = doc.get("on", doc.get(True))
+print("triggers:", " ".join(sorted(on)))
+print("jobs:", " ".join(sorted(doc["jobs"])))
+for job in doc["jobs"].values():
+    print("runs-on:", job["runs-on"])
+    for service in sorted(job.get("services", {}).values()):
+        print("service:", service["image"])
+    for name, value in sorted(job.get("env", {}).items()):
+        print("env:", name + "=" + str(value))
+    for step in job["steps"]:
+        if "uses" in step:
+            print("uses:", step["uses"])
+        if "run" in step:
+            print("run:", step["run"])
+    last = job["steps"][-1]
+    print("last-run:", last.get("run"))
+    for name, value in sorted(last.get("env", {}).items()):
+        print("last-env:", name + "=" + str(value))
+PY
+) || fail ".github/workflows/ci.yml does not parse as YAML"
+assert_contains "$workflow_facts" "triggers: pull_request push" "ci.yml runs on every push and every pull request"
+assert_contains "$workflow_facts" "jobs: ci" "ci.yml has one job"
+assert_contains "$workflow_facts" "runs-on: ubuntu-24.04" "the runner the spec names"
+assert_contains "$workflow_facts" "service: postgres:18" "the service image"
+assert_contains "$workflow_facts" "env: DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres" "DATABASE_URL points at the service container"
+assert_contains "$workflow_facts" "run: pnpm --dir web install --frozen-lockfile" "the web install"
+assert_contains "$workflow_facts" "run: pnpm --dir web exec playwright install --with-deps chromium" "the browser install"
+assert_contains "$workflow_facts" "run: shellcheck deploy/*.sh scripts/*.sh" "the shellcheck step"
+assert_contains "$workflow_facts" "run: SQLX_OFFLINE=true just check" "the check step, offline"
+grep -q -x -F -- 'last-run: just e2e' <<<"$workflow_facts" || fail "ci.yml must run just e2e, and run it last"
+# With DATABASE_URL set, the sqlx macros check every query against that
+# database, and the service container's has no tables: the build inside `just
+# e2e` must read the committed query cache instead.
+grep -q -x -F -- 'last-env: SQLX_OFFLINE=true' <<<"$workflow_facts" ||
+    fail "ci.yml must run just e2e with SQLX_OFFLINE=true, or its build checks the queries against a database that was never migrated"
+pass "(q) ci.yml runs the six steps of the spec on every push and pull request"
+
 echo "all check-recipes tests passed"

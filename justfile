@@ -173,19 +173,18 @@ e2e:
     set -euo pipefail
     just build
 
+    # psql and the server must reach the same server, and both take it from
+    # DATABASE_URL: psql through its PG* variables, the server through the URL
+    # of the scratch database. Nothing left in the environment sends psql
+    # somewhere else.
+    unset PGHOST PGPORT PGUSER PGPASSWORD
+    source scripts/e2e-pg-env.sh
+
     scratch_db="leadbuzz_e2e_${$}_${RANDOM}"
+    scratch_url=$(scripts/e2e-pg-env.sh --database "$scratch_db")
     server_log=$(mktemp)
     server_pid=""
     port=""
-    base_db_url="${DATABASE_URL:-postgres:///leadbuzz_dev?host=/var/run/postgresql}"
-    # Derive host/query suffix from DATABASE_URL when present so socket or TCP hosts match the host setup.
-    db_suffix=""
-    if [[ "$base_db_url" == *\?* ]]; then
-        db_suffix="?${base_db_url#*\?}"
-    elif [[ -d /var/run/postgresql ]]; then
-        db_suffix="?host=/var/run/postgresql"
-    fi
-    scratch_url="postgres:///${scratch_db}${db_suffix}"
 
     cleanup() {
         if [[ -n "$server_pid" ]]; then
