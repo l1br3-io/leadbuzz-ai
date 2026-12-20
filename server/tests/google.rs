@@ -59,7 +59,7 @@ impl Key {
 fn pkcs1(pkcs8: &[u8]) -> &[u8] {
     /// The element that starts `bytes` when it has `tag`: its contents, and
     /// what comes after it.
-    fn element<'a>(bytes: &'a [u8], tag: u8) -> (&'a [u8], &'a [u8]) {
+    fn element(bytes: &[u8], tag: u8) -> (&[u8], &[u8]) {
         assert_eq!(bytes[0], tag, "the element's tag");
         let (length, rest) = match bytes[1] {
             // A length that fits after the tag, and one that needs two bytes more.

@@ -572,8 +572,10 @@ impl Drop for TempDir {
     }
 }
 
-/// Every type the module exports for the client: its file, and how it is written.
-fn exported_types() -> Vec<(&'static str, fn(&Config) -> Result<(), ts_rs::ExportError>)> {
+/// A type the module exports for the client: its file, and how it is written.
+type Exported = (&'static str, fn(&Config) -> Result<(), ts_rs::ExportError>);
+
+fn exported_types() -> Vec<Exported> {
     vec![
         ("Seller", Seller::export),
         ("MagicLinkRequest", MagicLinkRequest::export),

@@ -215,10 +215,10 @@ impl KeySource for GoogleKeys {
     fn keys<'a>(&'a self, kid: Option<&'a str>) -> Keys<'a> {
         Box::pin(async move {
             let mut cache = self.cache.lock().await;
-            if let Some(cached) = cache.as_ref() {
-                if reusable(cached, kid, Instant::now()) {
-                    return Ok(Arc::clone(&cached.keys));
-                }
+            if let Some(cached) = cache.as_ref()
+                && reusable(cached, kid, Instant::now())
+            {
+                return Ok(Arc::clone(&cached.keys));
             }
             let (fetched, fresh_for) = self.fetch().await?;
             let now = Instant::now();
@@ -300,7 +300,7 @@ fn validation(client_id: &str) -> Validation {
 fn key_id(credential: &str) -> Result<Option<String>, AppError> {
     decode_header(credential)
         .map(|header| header.kid)
-        .map_err(|error| refused(error))
+        .map_err(refused)
 }
 
 /// The claims of `credential`, once a key of `keys` has verified the
