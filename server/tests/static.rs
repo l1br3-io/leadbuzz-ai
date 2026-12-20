@@ -1,0 +1,193 @@
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use leadbuzz::AppState;
+use leadbuzz::config::{Config, Env, LogFormat};
+use leadbuzz::web::{Assets, MemoryAssets, router_with_assets};
+use serde_json::Value;
+use tower::ServiceExt;
+
+fn test_state() -> AppState {
+    AppState {
+        config: Config {
+            database_url: "postgres:///leadbuzz_test".to_owned(),
+            bind_addr: "127.0.0.1:0".parse().expect("valid socket addr"),
+            env: Env::Development,
+            log_format: LogFormat::Pretty,
+        },
+        db: sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .expect("build lazy pool"),
+    }
+}
+
+fn sample_assets() -> Arc<dyn Assets> {
+    Arc::new(
+        MemoryAssets::new()
+            .with_file(
+                "index.html",
+                b"<!doctype html><html><body><div id=\"root\">shell</div></body></html>".to_vec(),
+            )
+            .with_file(
+                "assets/app-AbCd1234.js",
+                b"console.log('leadbuzz shell payload for gzip compression verification');\n"
+                    .repeat(4),
+            )
+            .with_file("assets/app-AbCd1234.css", b"body{color:#111}".to_vec()),
+    )
+}
+
+async fn get(app: Router, uri: &str) -> axum::response::Response {
+    app.oneshot(
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .expect("build request"),
+    )
+    .await
+    .expect("router responds")
+}
+
+#[tokio::test]
+async fn serves_hashed_assets_immutable_and_spa_routes_no_cache() {
+    let app = router_with_assets(test_state(), sample_assets());
+
+    let asset = get(app.clone(), "/assets/app-AbCd1234.js").await;
+    assert_eq!(asset.status(), StatusCode::OK);
+    assert_eq!(
+        asset
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(
+        asset
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/javascript; charset=utf-8")
+    );
+
+    let root = get(app.clone(), "/").await;
+    assert_eq!(root.status(), StatusCode::OK);
+    assert_eq!(
+        root.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    let root_body = String::from_utf8(
+        to_bytes(root.into_body(), usize::MAX)
+            .await
+            .expect("read root")
+            .to_vec(),
+    )
+    .expect("utf8");
+    assert!(root_body.contains("id=\"root\""));
+
+    let leads = get(app.clone(), "/leads").await;
+    assert_eq!(leads.status(), StatusCode::OK);
+    assert_eq!(
+        leads
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    let leads_body = String::from_utf8(
+        to_bytes(leads.into_body(), usize::MAX)
+            .await
+            .expect("read leads")
+            .to_vec(),
+    )
+    .expect("utf8");
+    assert!(leads_body.contains("id=\"root\""));
+
+    let api_missing = get(app, "/api/nope").await;
+    assert_eq!(api_missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        api_missing
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let api_json: Value = serde_json::from_slice(
+        &to_bytes(api_missing.into_body(), usize::MAX)
+            .await
+            .expect("read api 404"),
+    )
+    .expect("json");
+    assert_eq!(api_json["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn every_response_carries_security_headers_without_unsafe_inline_script() {
+    let app = router_with_assets(test_state(), sample_assets());
+
+    for path in ["/", "/leads", "/assets/app-AbCd1234.css", "/api/nope"] {
+        let response = get(app.clone(), path).await;
+        let headers = response.headers();
+
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-sniff"),
+            "missing x-content-type-options on {path}"
+        );
+        assert_eq!(
+            headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY"),
+            "missing x-frame-options on {path}"
+        );
+        assert_eq!(
+            headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("strict-origin-when-cross-origin"),
+            "missing referrer-policy on {path}"
+        );
+
+        let csp = headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            csp.contains("script-src 'self'"),
+            "CSP must restrict script-src to 'self' on {path}, got: {csp}"
+        );
+        assert!(
+            !csp.contains("script-src 'unsafe-inline'")
+                && !csp.contains("script-src 'self' 'unsafe-inline'"),
+            "CSP must not include script-src 'unsafe-inline' on {path}, got: {csp}"
+        );
+        assert!(
+            csp.contains("manifest-src 'self'"),
+            "CSP must allow manifest-src 'self' on {path}, got: {csp}"
+        );
+    }
+
+    // Verify CompressionLayer compresses responses when client accepts gzip.
+    let compressed = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/assets/app-AbCd1234.js")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("compressed response");
+    assert_eq!(compressed.status(), StatusCode::OK);
+    assert_eq!(
+        compressed
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+}

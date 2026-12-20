@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE jobs\n        SET status = 'failed',\n            last_error = $2,\n            updated_at = now()\n        WHERE id = $1 AND status = 'running'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "daa08b0f68a1f732e49837662c81726fb1e9d05007350013a83bee0e0f85bcb3"
+}
