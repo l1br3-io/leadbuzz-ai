@@ -1,0 +1,69 @@
+# The deploy module's CI: one job on every push and every pull request, with
+# the server and the web checked, then a real browser against a release build.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    env:
+      # The server's own connection, to the service container below. psql and
+      # the scratch database of `just e2e` take the same route from it
+      # (scripts/e2e-pg-env.sh).
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          # The password of a container that lives as long as this job: it
+          # is set here, and is no secret anywhere else.
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      # pnpm's version comes from web/package.json's packageManager. Node is
+      # the runner's own.
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+
+      - uses: extractions/setup-just@v4
+
+      - name: Install the web's dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Install the browser
+        run: pnpm --dir web exec playwright install --with-deps chromium
+
+      - name: ShellCheck
+        run: shellcheck deploy/*.sh scripts/*.sh
+
+      # The sqlx macros read the committed query cache instead of a database.
+      - name: Check
+        run: SQLX_OFFLINE=true just check
+
+      # Offline again: with DATABASE_URL set, the macros would check every
+      # query against the service container's database, which has no tables.
+      - name: End to end
+        run: just e2e
+        env:
+          SQLX_OFFLINE: "true"

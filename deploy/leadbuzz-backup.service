@@ -1,0 +1,9 @@
+[Unit]
+Description=leadbuzz nightly backup
+
+[Service]
+Type=oneshot
+User=leadbuzz-backup
+EnvironmentFile=/etc/leadbuzz/backup.env
+ExecStart=/opt/leadbuzz/deploy/backup.sh
+ExecStartPost=/opt/leadbuzz/deploy/restore-check.sh
