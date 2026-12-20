@@ -134,7 +134,7 @@ fn set_cookie(token: &str, max_age: u64, secure: bool) -> String {
 }
 
 /// Whether the session cookie is `Secure`: in production, and only there.
-fn secure(config: &Config) -> bool {
+pub(super) fn secure(config: &Config) -> bool {
     config.env == Env::Production
 }
 

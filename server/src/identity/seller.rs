@@ -63,6 +63,36 @@ pub async fn get_seller(db: &PgPool, id: Uuid) -> Result<Seller, AppError> {
     .map_err(AppError::from)
 }
 
+/// The seller an address has, created if it has none: with the local part of
+/// the address as a placeholder name, to change on the account page. Two
+/// sign-ins racing for one new address still make one seller.
+pub async fn get_or_create_by_email(
+    db: &mut PgConnection,
+    email: &str,
+) -> Result<Seller, AppError> {
+    let local = email.split_once('@').map_or(email, |(local, _)| local);
+
+    sqlx::query!(
+        "INSERT INTO sellers (id, email, name, google_sub)
+         VALUES ($1, $2, $3, NULL)
+         ON CONFLICT (email) DO NOTHING",
+        Uuid::now_v7(),
+        email,
+        local,
+    )
+    .execute(&mut *db)
+    .await?;
+    sqlx::query_as!(
+        Seller,
+        "SELECT id, email, name, google_sub, created_at, updated_at
+         FROM sellers WHERE email = $1",
+        email,
+    )
+    .fetch_one(db)
+    .await
+    .map_err(AppError::from)
+}
+
 /// Handles `GET /api/me`: the signed-in seller, whose session is noted as seen.
 pub(super) async fn me(
     State(state): State<AppState>,

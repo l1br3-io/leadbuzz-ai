@@ -42,13 +42,14 @@ impl Services {
 }
 
 /// The module's routes, as the `/api` router mounts them: `/me`, the
-/// signed-in seller; `/auth/logout`; and `/auth/magic-link`, which asks for
-/// a sign-in link.
+/// signed-in seller; `/auth/logout`; and `/auth/magic-link` with its
+/// `/verify`, which ask for a sign-in link and use it.
 pub fn routes(services: Services) -> Router<AppState> {
     Router::new()
         .route("/me", get(seller::me))
         .route("/auth/logout", post(session::logout))
         .route("/auth/magic-link", post(magic_link::request))
+        .route("/auth/magic-link/verify", post(magic_link::verify))
         .layer(Extension(services.limiter))
         .layer(Extension(services.mailer))
 }

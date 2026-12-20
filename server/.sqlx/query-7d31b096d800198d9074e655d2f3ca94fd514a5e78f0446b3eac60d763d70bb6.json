@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sellers (id, email, name, google_sub)\n         VALUES ($1, $2, $3, NULL)\n         ON CONFLICT (email) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7d31b096d800198d9074e655d2f3ca94fd514a5e78f0446b3eac60d763d70bb6"
+}

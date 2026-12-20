@@ -23,7 +23,8 @@ use uuid::Uuid;
 
 use super::client_ip::{ClientIp, client_ip};
 use super::magic_link::{
-    self, LinkRequested, MagicLinkRequest, link, link_mail, normalize_email, safe_next,
+    self, LinkRequested, LinkUsed, MagicLinkRequest, VerifyLink, link, link_mail, normalize_email,
+    safe_next,
 };
 use super::mailer::{LogMailer, Mailer};
 use super::rate_limit::{FakeClock, RateLimiter};
@@ -566,6 +567,8 @@ fn exported_types() -> Vec<(&'static str, fn(&Config) -> Result<(), ts_rs::Expor
         ("Seller", Seller::export),
         ("MagicLinkRequest", MagicLinkRequest::export),
         ("LinkRequested", LinkRequested::export),
+        ("VerifyLink", VerifyLink::export),
+        ("LinkUsed", LinkUsed::export),
     ]
 }
 

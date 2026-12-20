@@ -1,4 +1,4 @@
-//! API tests of asking for a sign-in link.
+//! API tests of the sign-in link: asking for one, and using it.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 const OWN_ORIGIN: &str = "http://127.0.0.1:5173";
 
@@ -172,6 +173,43 @@ async fn stored_hashes(pool: &PgPool, email: &str) -> Vec<Vec<u8>> {
         .fetch_all(pool)
         .await
         .expect("the token rows")
+}
+
+/// A use of the link `token`.
+fn use_link(token: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/auth/magic-link/verify")
+        .header(header::ORIGIN, OWN_ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+        .body(Body::from(json!({ "token": token }).to_string()))
+        .expect("build request")
+}
+
+/// Asks for a link for `email` and returns its token.
+async fn link_token(app: &Router, fake: &FakeMailer, email: &str, next: Option<&str>) -> String {
+    let asked = answer(app, ask(email, next)).await;
+
+    assert_eq!(asked.status, StatusCode::ACCEPTED, "{}", asked.body);
+    token_of(link_of(fake.mails().last().expect("a mail was sent"))).to_owned()
+}
+
+/// `GET /api/me` with `cookie`.
+fn me(cookie: &str) -> Request<Body> {
+    Request::builder()
+        .uri("/api/me")
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .expect("build request")
+}
+
+/// How many rows a count answers.
+async fn count(pool: &PgPool, sql: &'static str) -> i64 {
+    sqlx::query_scalar::<_, i64>(sql)
+        .fetch_one(pool)
+        .await
+        .expect("counted")
 }
 
 #[sqlx::test]
@@ -439,4 +477,169 @@ async fn the_binary_s_router_asks_for_a_link_in_development(pool: PgPool) {
         .await
         .expect("counted");
     assert_eq!(rows, 1);
+}
+
+#[sqlx::test]
+async fn a_fresh_link_signs_in_and_answers_the_seller_and_the_next(pool: PgPool) {
+    let mut conn = pool.acquire().await.expect("a connection");
+    let seller = identity::seller::create(&mut conn, "ada@example.com", "Ada Lovelace", None)
+        .await
+        .expect("a seller");
+    let fake = Arc::new(FakeMailer::new(false));
+    let (app, _clock) = app(&pool, fake.clone());
+    let token = link_token(&app, &fake, "ada@example.com", Some("/settings")).await;
+
+    let response = app
+        .clone()
+        .oneshot(use_link(&token))
+        .await
+        .expect("the app responds");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .expect("the session cookie is set")
+        .to_owned();
+    assert!(cookie.starts_with("leadbuzz_session="), "{cookie}");
+    assert!(
+        cookie.ends_with("; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"),
+        "{cookie}"
+    );
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    let body: Value = serde_json::from_slice(&body).expect("a json body");
+    assert_eq!(
+        body,
+        json!({
+            "seller": {
+                "id": seller.id.to_string(),
+                "email": "ada@example.com",
+                "name": "Ada Lovelace",
+                "google_sub": null,
+                "created_at": body["seller"]["created_at"],
+                "updated_at": body["seller"]["updated_at"],
+            },
+            "next": "/settings",
+        })
+    );
+
+    // The cookie is a session: the seller is signed in.
+    let signed_in = answer(&app, me(cookie.split(';').next().expect("the pair"))).await;
+
+    assert_eq!(signed_in.status, StatusCode::OK);
+    assert_eq!(signed_in.body["email"], "ada@example.com");
+
+    // A link asked for without a `next` has none to go to.
+    let token = link_token(&app, &fake, "ada@example.com", None).await;
+    let used = answer(&app, use_link(&token)).await;
+
+    assert_eq!(used.status, StatusCode::OK);
+    assert_eq!(used.body["next"], Value::Null);
+}
+
+#[sqlx::test]
+async fn a_new_address_gets_one_account_named_after_its_local_part(pool: PgPool) {
+    let fake = Arc::new(FakeMailer::new(false));
+    let (app, _clock) = app(&pool, fake.clone());
+    let token = link_token(&app, &fake, "Grace@Example.com", None).await;
+
+    let used = answer(&app, use_link(&token)).await;
+
+    assert_eq!(used.status, StatusCode::OK);
+    assert_eq!(used.body["seller"]["email"], "grace@example.com");
+    assert_eq!(used.body["seller"]["name"], "grace");
+    let account = used.body["seller"]["id"].clone();
+
+    // The next link for the address signs into the same account.
+    let token = link_token(&app, &fake, "grace@example.com", None).await;
+    let again = answer(&app, use_link(&token)).await;
+
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.body["seller"]["id"], account);
+    assert_eq!(count(&pool, "SELECT count(*) FROM sellers").await, 1);
+}
+
+#[sqlx::test]
+async fn a_used_an_expired_and_an_unknown_link_answer_422_with_one_message(pool: PgPool) {
+    let fake = Arc::new(FakeMailer::new(false));
+    let (app, _clock) = app(&pool, fake.clone());
+    let token = link_token(&app, &fake, "ada@example.com", None).await;
+    assert_eq!(answer(&app, use_link(&token)).await.status, StatusCode::OK);
+    let used = answer(&app, use_link(&token)).await;
+
+    // A link that ran out before it was used: a row the test ages itself.
+    let expired = [3u8; 32];
+    sqlx::query(
+        "INSERT INTO sign_in_tokens (id, email, token_hash, expires_at)
+         VALUES ($1, 'old@example.com', $2, now() - interval '1 second')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(expired.as_slice())
+    .execute(&pool)
+    .await
+    .expect("an expired row");
+
+    let expired = answer(&app, use_link(&URL_SAFE_NO_PAD.encode(expired))).await;
+    let unknown = answer(&app, use_link(&URL_SAFE_NO_PAD.encode([9u8; 32]))).await;
+    let garbage = answer(&app, use_link("not a token!")).await;
+
+    for refused in [&used, &expired, &unknown, &garbage] {
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refused.code(), "validation_error");
+        assert_eq!(
+            refused.body["error"]["message"], used.body["error"]["message"],
+            "the answers differ"
+        );
+    }
+    let sessions = count(&pool, "SELECT count(*) FROM sessions").await;
+
+    assert_eq!(sessions, 1, "only the one good use started a session");
+}
+
+#[sqlx::test]
+async fn two_uses_of_one_link_at_once_admit_exactly_one(pool: PgPool) {
+    let fake = Arc::new(FakeMailer::new(false));
+    let (app, _clock) = app(&pool, fake.clone());
+    let token = link_token(&app, &fake, "ada@example.com", None).await;
+
+    let (first, second) = tokio::join!(
+        app.clone().oneshot(use_link(&token)),
+        app.clone().oneshot(use_link(&token)),
+    );
+    let statuses = [
+        first.expect("the app responds").status(),
+        second.expect("the app responds").status(),
+    ];
+
+    assert!(statuses.contains(&StatusCode::OK), "{statuses:?}");
+    assert!(
+        statuses.contains(&StatusCode::UNPROCESSABLE_ENTITY),
+        "{statuses:?}"
+    );
+    let sessions = count(&pool, "SELECT count(*) FROM sessions").await;
+
+    assert_eq!(sessions, 1);
+}
+
+#[sqlx::test]
+async fn two_links_for_one_new_address_used_at_once_make_one_account(pool: PgPool) {
+    let fake = Arc::new(FakeMailer::new(false));
+    let (app, _clock) = app(&pool, fake.clone());
+    let first = link_token(&app, &fake, "grace@example.com", None).await;
+    let second = link_token(&app, &fake, "grace@example.com", None).await;
+
+    let (a, b) = tokio::join!(
+        app.clone().oneshot(use_link(&first)),
+        app.clone().oneshot(use_link(&second)),
+    );
+
+    assert_eq!(a.expect("the app responds").status(), StatusCode::OK);
+    assert_eq!(b.expect("the app responds").status(), StatusCode::OK);
+    let sellers = count(&pool, "SELECT count(*) FROM sellers").await;
+
+    assert_eq!(sellers, 1);
+    assert_eq!(count(&pool, "SELECT count(*) FROM sessions").await, 2);
 }
