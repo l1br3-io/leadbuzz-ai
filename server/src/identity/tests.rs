@@ -220,3 +220,58 @@ fn the_default_limiter_runs_on_the_real_clock() {
     assert_eq!(limiter.check("198.51.100.7", 1, hour), None);
     assert!(limiter.check("198.51.100.7", 1, hour).is_some());
 }
+
+#[test]
+fn a_key_leaves_memory_once_its_allowance_is_back() {
+    let clock = Arc::new(FakeClock::default());
+    let limiter = limiter_on(&clock);
+    limiter.check("198.51.100.7", 5, MINUTE);
+    assert_eq!(limiter.tracked_keys(), 1);
+
+    clock.advance(Duration::from_secs(70));
+    limiter.check("203.0.113.5", 5, MINUTE);
+
+    assert_eq!(limiter.tracked_keys(), 1, "only the new key is left");
+}
+
+#[test]
+fn pruning_waits_for_its_interval() {
+    let clock = Arc::new(FakeClock::default());
+    let limiter = limiter_on(&clock);
+    limiter.check("198.51.100.7", 5, MINUTE);
+
+    clock.advance(Duration::from_secs(59));
+    limiter.check("203.0.113.5", 5, MINUTE);
+    assert_eq!(
+        limiter.tracked_keys(),
+        2,
+        "nothing is pruned before a minute"
+    );
+
+    clock.advance(Duration::from_secs(2));
+    limiter.check("192.0.2.1", 5, MINUTE);
+    assert_eq!(limiter.tracked_keys(), 2, "the idle key is pruned after it");
+}
+
+#[test]
+fn a_key_still_on_allowance_survives_a_prune() {
+    let clock = Arc::new(FakeClock::default());
+    let limiter = limiter_on(&clock);
+    limiter.check("203.0.113.5", 5, MINUTE);
+
+    clock.advance(Duration::from_secs(50));
+    for _ in 0..5 {
+        limiter.check("198.51.100.7", 5, MINUTE);
+    }
+    clock.advance(Duration::from_secs(20));
+    limiter.check("192.0.2.1", 5, MINUTE);
+
+    // One interval of the window has passed since the burst, so one is allowed.
+    assert_eq!(limiter.check("198.51.100.7", 5, MINUTE), None);
+    // The next opens with the following interval, 4 s away. Had the prune
+    // dropped the key, its whole burst would be back and this would pass.
+    assert_eq!(
+        limiter.check("198.51.100.7", 5, MINUTE),
+        Some(Duration::from_secs(4))
+    );
+}

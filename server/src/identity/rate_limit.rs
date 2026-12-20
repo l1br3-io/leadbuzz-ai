@@ -46,8 +46,7 @@ pub struct FakeClock {
 impl FakeClock {
     /// Moves the clock forward by `by`.
     pub fn advance(&self, by: Duration) {
-        let nanos = u64::try_from(by.as_nanos()).expect("a duration below 584 years");
-        self.nanos.fetch_add(nanos, Ordering::Relaxed);
+        self.nanos.fetch_add(nanos(by), Ordering::Relaxed);
     }
 }
 
@@ -77,15 +76,21 @@ type Buckets = governor::RateLimiter<
     NoOpMiddleware<Duration>,
 >;
 
+/// How much clock time passes between two looks for keys gone idle.
+const PRUNE_EVERY: Duration = Duration::from_secs(60);
+
 /// An in-memory, keyed limiter, with a bucket per key: a key may act `limit`
 /// times in a burst, then once every `window / limit`. What it may not do
 /// yet, [`Self::check`] refuses with the time left to wait.
 ///
-/// A key, once seen, stays in memory until the process restarts.
+/// A key is held only while its bucket is spent: once its allowance is back
+/// to full, the next prune drops it.
 #[derive(Debug)]
 pub struct RateLimiter {
     clock: Arc<dyn Clock>,
     limits: Mutex<HashMap<(u32, Duration), Arc<Buckets>>>,
+    /// On the limiter's clock, when keys were last pruned.
+    pruned_at: AtomicU64,
 }
 
 impl RateLimiter {
@@ -99,6 +104,7 @@ impl RateLimiter {
         Self {
             clock,
             limits: Mutex::new(HashMap::new()),
+            pruned_at: AtomicU64::new(0),
         }
     }
 
@@ -109,6 +115,7 @@ impl RateLimiter {
     pub fn check(&self, key: &str, limit: u32, window: Duration) -> Option<Duration> {
         // Read before the check, so the wait errs on the long side.
         let now = self.clock.elapsed();
+        self.prune_if_due(now);
         self.buckets(limit, window)
             .check_key(&key.to_owned())
             .err()
@@ -125,12 +132,58 @@ impl RateLimiter {
             ))
         }))
     }
+
+    /// Drops the keys whose allowance is back to full, so memory follows the
+    /// keys in use and not every key ever seen. Runs on a check, at most once
+    /// every [`PRUNE_EVERY`].
+    fn prune_if_due(&self, now: Duration) {
+        let last = self.pruned_at.load(Ordering::Relaxed);
+        if now.saturating_sub(Duration::from_nanos(last)) < PRUNE_EVERY {
+            return;
+        }
+        if self
+            .pruned_at
+            .compare_exchange(last, nanos(now), Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            // Another check is pruning right now.
+            return;
+        }
+        // The buckets are shared, so the walk runs outside the lock.
+        let limits: Vec<_> = self
+            .limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(Arc::clone)
+            .collect();
+        for buckets in limits {
+            buckets.retain_recent();
+            buckets.shrink_to_fit();
+        }
+    }
+
+    /// How many keys are held, across all limits. For tests.
+    #[cfg(test)]
+    pub(super) fn tracked_keys(&self) -> usize {
+        self.limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(|buckets| buckets.len())
+            .sum()
+    }
 }
 
 impl Default for RateLimiter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A duration as whole nanoseconds.
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).expect("a duration below 584 years")
 }
 
 /// `limit` events spread evenly over `window`, all of them available at once.
