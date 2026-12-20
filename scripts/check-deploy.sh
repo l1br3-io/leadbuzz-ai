@@ -74,7 +74,7 @@ failed=0
 # beside it as .new, no unit, timer, or Caddyfile installed, and an empty log
 # of what the fake commands were asked to do.
 fresh_tree() {
-    rm -rf "$work/opt" "$work/etc"
+    rm -rf "${work:?}/opt" "${work:?}/etc"
     mkdir -p "$work/opt/leadbuzz" "$unit_dir" "$(dirname "$caddyfile")"
     echo "$old_build" >"$binary"
     stage_new_build

@@ -299,6 +299,8 @@ assert_eq "$(DATABASE_URL='postgres://user:secret@127.0.0.1:5999/postgres?host=/
 sourced=$(DATABASE_URL='postgres://user:secret@db.example:5432/postgres' bash -c 'set -euo pipefail; source "$1"; env' _ "$pg_env_script" |
     grep -E '^PG(HOST|PORT|USER|PASSWORD)=' | sort | tr '\n' ' ')
 assert_eq "$sourced" "PGHOST=db.example PGPASSWORD=secret PGPORT=5432 PGUSER=user " "sourced, it exports the variables"
+# $PGHOST below is the inner bash's to expand, so it stays in single quotes.
+# shellcheck disable=SC2016
 sourced=$(env -u DATABASE_URL bash -c 'set -euo pipefail; PGHOST=kept; source "$1"; echo "PGHOST=$PGHOST"' _ "$pg_env_script")
 assert_eq "$sourced" "PGHOST=kept" "sourced with DATABASE_URL unset, it changes nothing"
 if not_url=$(DATABASE_URL='host=/var/run/postgresql dbname=leadbuzz_dev' "$pg_env_script" 2>&1); then
@@ -325,15 +327,17 @@ assert_eq "$(DATABASE_URL='postgres://[::1]/postgres' "$pg_env_script" --databas
     "postgres://[::1]/leadbuzz_e2e_1" "an IPv6 host keeps its brackets"
 assert_eq "$(env -u DATABASE_URL "$pg_env_script" --database leadbuzz_e2e_1)" \
     "postgres:///leadbuzz_e2e_1?host=/var/run/postgresql" "with DATABASE_URL unset, the dev machine's socket"
-if bad_arg=$("$pg_env_script" --database 2>&1); then
+if "$pg_env_script" --database >/dev/null 2>&1; then
     fail "scripts/e2e-pg-env.sh --database must refuse a missing database name"
 fi
-if bad_arg=$("$pg_env_script" --elsewhere 2>&1); then
+if "$pg_env_script" --elsewhere >/dev/null 2>&1; then
     fail "scripts/e2e-pg-env.sh must refuse an unknown argument"
 fi
 
 # The recipe sources it before its first psql, and takes the scratch URL from it.
 e2e_recipe=$(sed -n '/^e2e:$/,/^[a-z-]*:$/p' "$repo_root/justfile")
+# The needle is the justfile's own text, $ and quotes included.
+# shellcheck disable=SC2016
 assert_contains "$e2e_recipe" 'scripts/e2e-pg-env.sh --database "$scratch_db"' "the e2e recipe takes its scratch URL from scripts/e2e-pg-env.sh"
 assert_contains "$e2e_recipe" "source scripts/e2e-pg-env.sh" "the e2e recipe sources scripts/e2e-pg-env.sh"
 [[ "$e2e_recipe" =~ source\ scripts/e2e-pg-env.sh.*psql ]] || fail "the e2e recipe must source scripts/e2e-pg-env.sh before its first psql"
