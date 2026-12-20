@@ -3,10 +3,12 @@ set -euo pipefail
 
 # Self-test for the deploy scripts. Every case runs against a throwaway tree
 # in a temporary directory: no root, no systemd, no network, and no real
-# server. Most put fake commands on PATH. The backup cases run for real
-# instead: pg_dump reads the dev database and writes nothing to it, and the
-# dump, its offsite copy, and the dead man's listener live in the temporary
-# directory and on loopback.
+# server. Most put fake commands on PATH. The backup and restore cases run for
+# real instead: pg_dump reads the dev database and writes nothing to it, and
+# the dump, its offsite copy, and the dead man's listener live in the temporary
+# directory and on loopback. The restore check's scratch database, and the
+# throwaway database that stands in for the live one where a case has to
+# change it, are dropped before the run ends.
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
@@ -67,11 +69,23 @@ wipe() {
     done
 }
 
+# Drops the throwaway database of section 6, if a case left it behind. Quiet:
+# at exit there is nothing left to report to, and the next case's own
+# assertions see a database that stayed.
+drop_source_db() {
+    [[ -n "${source_db:-}" ]] || return 0
+    psql "${dev_url:-postgres:///leadbuzz_dev?host=/var/run/postgresql}" -At -q -v ON_ERROR_STOP=1 \
+        -c "drop database if exists \"$source_db\" with (force)" >/dev/null 2>&1 || true
+}
+
 work=$(mktemp -d /tmp/leadbuzz-check-deploy.XXXXXX)
 # The dead man's listener of section 5, from when it is started until it is
 # stopped; a run that fails in between must not leave it running.
 ping_pid=''
-trap '[[ -z "$ping_pid" ]] || kill "$ping_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+# The throwaway database of section 6, named here so the exit trap can drop it
+# after a case that failed before its own end.
+source_db="leadbuzz_check_source_${work##*.}"
+trap 'drop_source_db; [[ -z "$ping_pid" ]] || kill "$ping_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 # 1. deploy/remote-install.sh: the unit, timer, and Caddyfile, then the binary
 
@@ -895,11 +909,185 @@ run_case case_backup_prunes "(l) a dump older than 7 days is pruned, and nothing
 run_case case_backup_pings "(m) the dead man is requested once after a success and never after a failure"
 stop_ping_listener
 
-# 6. Nothing is left behind: no process from the tree, and not the tree
+# 6. deploy/restore-check.sh: the newest dump, restored into a scratch
+#    database and compared with the live database
+
+# restore-check.sh runs for real, with the commands it names. It reads the
+# dumps from $backup_dir and creates and drops its scratch database, as on the
+# server, on the dev server. Where a case has to change the live database, a
+# throwaway database, $source_db, stands in for it: the dev database's data is
+# never written. That database has a migrations table with one row and an
+# empty jobs table, as the dev database has.
+restore_script="$repo_root/deploy/restore-check.sh"
+scratch_db=leadbuzz_restore_check
+
+# The databases of the dev server whose name starts with leadbuzz_: the dev
+# database, and a scratch or throwaway database a case left behind.
+leadbuzz_databases() {
+    psql "$dev_url" -At -v ON_ERROR_STOP=1 -c "select datname from pg_database where datname ~ '^leadbuzz_' order by 1"
+}
+
+# The rows pg_database has for the scratch database: 0 once the check, or the
+# exit trap, dropped it.
+scratch_databases() {
+    psql "$dev_url" -At -v ON_ERROR_STOP=1 -c "select count(*) from pg_database where datname = '$scratch_db'"
+}
+
+# Creates $source_db and its two tables. Afterwards SOURCE_URL is its URL, on
+# the route of $dev_url.
+make_source_db() {
+    drop_source_db
+    psql "$dev_url" -At -q -v ON_ERROR_STOP=1 -c "create database \"$source_db\" template template0" >/dev/null
+    SOURCE_URL=$(DATABASE_URL="$dev_url" "$repo_root/scripts/e2e-pg-env.sh" --database "$source_db")
+    psql "$SOURCE_URL" -At -q -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+create table _sqlx_migrations (version bigint primary key, success boolean not null);
+create table jobs (id bigint primary key);
+insert into _sqlx_migrations values (1, true);
+SQL
+}
+
+# Dumps the throwaway database with pg_dump, as backup.sh does, into the dump
+# directory.
+dump_source_db() {
+    pg_dump --no-password --format=custom --file="$backup_dir/leadbuzz-$(date -u +%Y%m%d-%H%M%S).dump" "$SOURCE_URL"
+}
+
+# Prints the URL $1 with its database moved from the path into a dbname
+# parameter of the query. libpq prefers that parameter to the path.
+dbname_url() {
+    local scheme authority path query
+    [[ "$1" =~ ^(postgres(ql)?)://([^/?#]*)([^?#]*)(\?[^#]*)? ]] || fail "not a URL: $1"
+    scheme=${BASH_REMATCH[1]} authority=${BASH_REMATCH[3]} path=${BASH_REMATCH[4]} query=${BASH_REMATCH[5]-}
+    query=${query#\?}
+    if [[ -n "$query" ]]; then query="&$query"; fi
+    printf '%s://%s/?dbname=%s%s\n' "$scheme" "$authority" "${path#/}" "$query"
+}
+
+# Runs restore-check.sh on the database at URL $1, reading the dumps from
+# $backup_dir. Afterwards STATUS holds the exit code and $work/output what the
+# script printed.
+run_restore_check() {
+    local status=0
+    env LEADBUZZ_DATABASE_URL="$1" DUMP_DIR="$backup_dir" "$restore_script" >"$work/output" 2>&1 || status=$?
+    STATUS=$status
+}
+
+# The databases of the dev server before any case here ran; each case ends
+# with the same list.
+databases_before=$(leadbuzz_databases)
+
+# (n) Right after a backup of the dev database, the check passes. It names the
+# latest migration and every table in public with the count the live database
+# has, and the scratch database is gone.
+case_restore_check_passes() {
+    local table live
+    make_backup_tree
+    run_backup "$dev_url"
+    assert_eq "$STATUS" 0 "the backup before the check"
+    run_restore_check "$dev_url"
+    assert_eq "$STATUS" 0 "the restore check on a current dump"
+    while IFS= read -r table; do
+        live=$(psql "$dev_url" -At -v ON_ERROR_STOP=1 -c "select count(*) from public.\"$table\"")
+        assert_contains "$(cat "$work/output")" "ok   $table: $live $([[ "$live" -eq 1 ]] && echo row || echo rows) in the dump and live" "the check's line for $table"
+    done < <(psql "$dev_url" -At -v ON_ERROR_STOP=1 \
+        -c "select table_name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by 1")
+    assert_contains "$(cat "$work/output")" "ok   latest migration: " "the check's line for the latest migration"
+    assert_eq "$(scratch_databases)" 0 "the scratch databases after the check"
+    assert_eq "$(leadbuzz_databases)" "$databases_before" "the databases after the check"
+}
+
+# (o) A dump taken before a row was added to the live database: the check
+# names the table with both counts, exits non-zero, and the scratch database
+# is gone all the same.
+case_restore_check_names_table() {
+    local output
+    make_backup_tree
+    make_source_db
+    dump_source_db
+    psql "$SOURCE_URL" -At -q -v ON_ERROR_STOP=1 -c 'insert into jobs values (1)' >/dev/null
+    run_restore_check "$SOURCE_URL"
+    output=$(cat "$work/output")
+    [[ "$STATUS" -ne 0 ]] || fail "a dump taken before a row was added must make the check exit non-zero"
+    assert_contains "$output" "FAIL jobs: the dump has 0 rows, the live database has 1 row" "the check on a stale dump"
+    assert_eq "$(scratch_databases)" 0 "the scratch databases after a failed check"
+
+    # The same through a URL that names its database in the query instead of
+    # the path. There libpq prefers the query, so the scratch database's URL
+    # has to leave that parameter out; kept, it would send the restore into
+    # the live database.
+    run_restore_check "$(dbname_url "$SOURCE_URL")"
+    output=$(cat "$work/output")
+    assert_contains "$output" "FAIL jobs: the dump has 0 rows, the live database has 1 row" "the check through a URL with a dbname parameter"
+    assert_eq "$(scratch_databases)" 0 "the scratch databases after the check through a URL with a dbname parameter"
+
+    # With a newer, current dump beside the stale one, the newest is the one
+    # restored, and the check passes.
+    dump_source_db
+    run_restore_check "$SOURCE_URL"
+    assert_eq "$STATUS" 0 "the restore check with a newer dump beside the stale one"
+    assert_contains "$(cat "$work/output")" "ok   jobs: 1 row in the dump and live" "the line for the row only the newer dump has"
+    assert_eq "$(scratch_databases)" 0 "the scratch databases after the check"
+    drop_source_db
+    assert_eq "$(leadbuzz_databases)" "$databases_before" "the databases after the case"
+}
+
+# (o, continued) Three dumps that differ from the live database in other ways.
+# One taken before a migration ran, a migration that added a table: the check
+# names the latest migration, the migrations table's new count, and the table
+# the dump does not have. One whose table was dropped since: the check names
+# the table the live database no longer has. And one pg_restore cannot read:
+# the check exits non-zero, and the scratch database is gone all the same.
+case_restore_check_names_schema() {
+    local output
+    make_backup_tree
+    make_source_db
+    dump_source_db
+    psql "$SOURCE_URL" -At -q -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+create table leads (id bigint primary key);
+insert into _sqlx_migrations values (2, true);
+SQL
+    run_restore_check "$SOURCE_URL"
+    output=$(cat "$work/output")
+    [[ "$STATUS" -ne 0 ]] || fail "a dump taken before a migration ran must make the check exit non-zero"
+    assert_contains "$output" "FAIL latest migration: the dump has 1, the live database has 2" "the line for the latest migration"
+    assert_contains "$output" "FAIL _sqlx_migrations: the dump has 1 row, the live database has 2 rows" "the migrations table's line"
+    assert_contains "$output" "FAIL leads: in the live database, not in the dump" "the added table's line"
+    assert_contains "$output" "ok   jobs: 0 rows in the dump and live" "the unchanged table's line"
+    assert_eq "$(scratch_databases)" 0 "the scratch databases after a failed check"
+
+    make_backup_tree
+    make_source_db
+    dump_source_db
+    psql "$SOURCE_URL" -At -q -v ON_ERROR_STOP=1 -c 'drop table jobs' >/dev/null
+    run_restore_check "$SOURCE_URL"
+    output=$(cat "$work/output")
+    [[ "$STATUS" -ne 0 ]] || fail "a dump of a table the live database no longer has must make the check exit non-zero"
+    assert_contains "$output" "FAIL jobs: in the dump, not in the live database" "the dropped table's line"
+    assert_contains "$output" "ok   _sqlx_migrations: 1 row in the dump and live" "the unchanged table's line"
+    assert_eq "$(scratch_databases)" 0 "the scratch databases after a failed check"
+
+    make_backup_tree
+    printf 'not a dump' >"$backup_dir/leadbuzz-20991231-000000.dump"
+    run_restore_check "$SOURCE_URL"
+    [[ "$STATUS" -ne 0 ]] || fail "a dump pg_restore cannot read must make the check exit non-zero"
+    assert_eq "$(scratch_databases)" 0 "the scratch databases after a failed restore"
+
+    drop_source_db
+    assert_eq "$(leadbuzz_databases)" "$databases_before" "the databases after the case"
+}
+
+run_case case_restore_check_passes "(n) after a backup, the restore check passes and no scratch database remains"
+run_case case_restore_check_names_table "(o) a dump from before a row was added: the table is named, the exit is non-zero, no scratch database remains"
+run_case case_restore_check_names_schema "(o, continued) a dump from before a migration, one of a dropped table, and one that cannot be read are each named, and the scratch database is gone"
+
+# 7. Nothing is left behind: no process from the tree, not the tree, and no
+#    database
 
 # The pattern is the tree's own random path, which no process started before
 # this test can have in its command line.
 assert_eq "$(pgrep -f "$work/" || true)" "" "a process from the throwaway tree is still running"
+drop_source_db
+assert_eq "$(leadbuzz_databases)" "$databases_before" "the databases the run left behind"
 rm -rf "$work"
 [[ ! -e "$work" ]] || fail "the temporary directory $work is still there"
 
