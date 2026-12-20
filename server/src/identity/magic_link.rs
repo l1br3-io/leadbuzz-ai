@@ -170,18 +170,34 @@ fn query_encoded(value: &str) -> String {
     encoded
 }
 
-/// The mail that carries `link`, which lives for `ttl` and works once.
+/// The mail that carries `link`, which lives for `ttl` and works once: the
+/// same words as text and as HTML, where the link is the anchor too.
 pub fn link_mail(to: &str, link: &str, ttl: Duration) -> Mail {
     let minutes = ttl.as_secs() / 60;
     let unit = if minutes == 1 { "minute" } else { "minutes" };
+    let lifetime = format!(
+        "The link expires in {minutes} {unit} and works once. If you did not ask for it, you can ignore this mail."
+    );
+    let shown = html_escaped(link);
 
     Mail {
         to: to.to_owned(),
         subject: "Your leadbuzz sign-in link".to_owned(),
-        text: format!(
-            "Sign in to leadbuzz by opening this link:\n\n{link}\n\nThe link expires in {minutes} {unit} and works once. If you did not ask for it, you can ignore this mail."
+        text: format!("Sign in to leadbuzz by opening this link:\n\n{link}\n\n{lifetime}"),
+        html: format!(
+            "<p>Sign in to leadbuzz by opening this link:</p>\n<p><a href=\"{shown}\">{shown}</a></p>\n<p>{lifetime}</p>"
         ),
     }
+}
+
+/// `value` as text in an HTML document, and as an attribute's value. The `&`
+/// goes first, so the entities written for it are left as they are.
+fn html_escaped(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// Writes a token for `email` and returns it: 32 random bytes in base64url.

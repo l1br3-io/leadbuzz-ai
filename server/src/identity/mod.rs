@@ -17,7 +17,7 @@ use axum::Extension;
 use axum::Router;
 use axum::routing::{get, post};
 
-use mailer::{LogMailer, Mailer};
+use mailer::{LogMailer, Mailer, RESEND_API, ResendMailer};
 use rate_limit::RateLimiter;
 
 use crate::AppState;
@@ -32,11 +32,23 @@ pub struct Services {
 }
 
 impl Services {
-    /// The services the binary runs with for `config`.
+    /// The services the binary runs with for `config`. With a Resend key and
+    /// an address to send from, mail goes through Resend; with either one
+    /// missing, the log mailer stands in, and sends nowhere outside
+    /// development.
     pub fn new(config: &Config) -> Self {
+        let mailer: Arc<dyn Mailer> = match (&config.resend_api_key, &config.email_from) {
+            (Some(key), Some(from)) => Arc::new(ResendMailer::new(
+                key.clone().into(),
+                from.clone(),
+                RESEND_API,
+            )),
+            _ => Arc::new(LogMailer::new(config.env)),
+        };
+
         Self {
             limiter: Arc::new(RateLimiter::new()),
-            mailer: Arc::new(LogMailer::new(config.env)),
+            mailer,
         }
     }
 }

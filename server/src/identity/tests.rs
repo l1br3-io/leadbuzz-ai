@@ -3,30 +3,36 @@
 //! sessions, and link tokens).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Extension;
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::Request as AxumRequest;
+use axum::extract::State;
 use axum::extract::connect_info::ConnectInfo;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
-use axum::routing::get;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 use ts_rs::{Config, TS};
 use uuid::Uuid;
 
+use super::Services;
 use super::client_ip::{ClientIp, client_ip};
 use super::magic_link::{
     self, LinkRequested, LinkUsed, MagicLinkRequest, VerifyLink, link, link_mail, normalize_email,
     safe_next,
 };
-use super::mailer::{LogMailer, Mailer};
+use super::mailer::{LogMailer, Mailer, ResendMailer};
 use super::rate_limit::{FakeClock, RateLimiter};
 use super::seller::{self, Seller};
 use super::session::{self, Session, cleared_cookie, cookie, token_from};
@@ -704,6 +710,26 @@ fn the_mail_says_how_long_the_link_lives_and_that_it_works_once() {
     );
 }
 
+#[test]
+fn the_mail_is_html_too_with_the_link_escaped() {
+    let next = link("https://leadbuzz.example", "tok", Some("/leads?x=1&y=2"));
+    let mail = link_mail("ada@example.com", &next, Duration::from_mins(10));
+    // The one `&` of the link is an entity in HTML; the rest is as it is.
+    let shown = "https://leadbuzz.example/sign-in?token=tok&amp;next=%2Fleads%3Fx%3D1%26y%3D2";
+
+    assert!(
+        mail.html
+            .contains(&format!("<a href=\"{shown}\">{shown}</a>")),
+        "{}",
+        mail.html
+    );
+    assert!(
+        mail.html.contains("expires in 10 minutes and works once"),
+        "{}",
+        mail.html
+    );
+}
+
 #[tokio::test]
 async fn the_log_mailer_sends_in_development_only() {
     let mail = link_mail("ada@example.com", LINK, Duration::from_mins(10));
@@ -716,6 +742,222 @@ async fn the_log_mailer_sends_in_development_only() {
         LogMailer::new(Env::Production).send(&mail).await.is_err(),
         "a link never reaches a production log"
     );
+}
+
+const KEY: &str = "re_test_key";
+const FROM: &str = "leadbuzz <noreply@example.com>";
+
+/// One request, as the mock Resend saw it.
+#[derive(Debug, Clone)]
+struct Seen {
+    method: Method,
+    path: String,
+    authorization: Option<String>,
+    content_type: Option<String>,
+    body: Value,
+}
+
+/// What the mock Resend answers, and the request it has seen.
+#[derive(Clone)]
+struct Answer {
+    status: StatusCode,
+    body: &'static str,
+    seen: Arc<Mutex<Option<Seen>>>,
+}
+
+async fn answer(State(state): State<Answer>, request: AxumRequest) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.expect("the request body");
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+
+    *state.seen.lock().expect("not poisoned") = Some(Seen {
+        method: parts.method,
+        path: parts.uri.path().to_owned(),
+        authorization: header("authorization"),
+        content_type: header("content-type"),
+        body: serde_json::from_slice(&bytes).expect("a JSON body"),
+    });
+
+    (
+        state.status,
+        [(header::CONTENT_TYPE, "application/json")],
+        state.body,
+    )
+        .into_response()
+}
+
+/// Resend standing on the loopback interface: it answers every request the
+/// same way, and keeps the last one it was sent.
+struct MockResend {
+    endpoint: String,
+    seen: Arc<Mutex<Option<Seen>>>,
+}
+
+impl MockResend {
+    async fn start(status: StatusCode, body: &'static str) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a port");
+        let endpoint = format!("http://{}", listener.local_addr().expect("the address"));
+        let seen = Arc::new(Mutex::new(None));
+        let app = Router::new()
+            .route("/emails", post(answer))
+            .with_state(Answer {
+                status,
+                body,
+                seen: Arc::clone(&seen),
+            });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        Self { endpoint, seen }
+    }
+
+    /// A mailer that sends to this mock, as the binary sends to Resend.
+    fn mailer(&self) -> ResendMailer {
+        ResendMailer::new(KEY.into(), FROM.to_owned(), self.endpoint.clone())
+    }
+
+    /// The request the mock was sent.
+    fn seen(&self) -> Seen {
+        self.seen
+            .lock()
+            .expect("not poisoned")
+            .clone()
+            .expect("a request was sent")
+    }
+}
+
+fn a_mail() -> crate::identity::mailer::Mail {
+    link_mail("ada@example.com", LINK, Duration::from_mins(10))
+}
+
+fn app_config(env: Env, key: Option<&str>, from: Option<&str>) -> crate::config::Config {
+    crate::config::Config::from_lookup(|name| match name {
+        "LEADBUZZ_DATABASE_URL" => Some("postgres:///leadbuzz_test".to_owned()),
+        "LEADBUZZ_PUBLIC_ORIGIN" => Some("https://leadbuzz.example".to_owned()),
+        "LEADBUZZ_ENV" => Some(env.as_str().to_owned()),
+        "LEADBUZZ_RESEND_API_KEY" => key.map(str::to_owned),
+        "LEADBUZZ_EMAIL_FROM" => from.map(str::to_owned),
+        _ => None,
+    })
+    .expect("a config that loads")
+}
+
+#[tokio::test]
+async fn the_resend_mailer_posts_the_mail_with_the_key_as_a_bearer() {
+    let mock = MockResend::start(StatusCode::OK, r#"{"id":"mail-42"}"#).await;
+    let mail = a_mail();
+
+    mock.mailer()
+        .send(&mail)
+        .await
+        .expect("a 200 is a mail Resend took");
+
+    let seen = mock.seen();
+    assert_eq!(seen.method, Method::POST);
+    assert_eq!(seen.path, "/emails");
+    assert_eq!(seen.authorization.as_deref(), Some("Bearer re_test_key"));
+    assert_eq!(seen.content_type.as_deref(), Some("application/json"));
+    // Exactly these five fields, and nothing else.
+    assert_eq!(
+        seen.body,
+        json!({
+            "from": FROM,
+            "to": "ada@example.com",
+            "subject": mail.subject,
+            "text": mail.text,
+            "html": mail.html,
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_2xx_fails_the_mail_and_names_the_status() {
+    let mail = a_mail();
+
+    for status in [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let mock = MockResend::start(status, r#"{"message":"no"}"#).await;
+
+        let refused = mock
+            .mailer()
+            .send(&mail)
+            .await
+            .expect_err("an answer that is not 2xx is no sent mail");
+
+        assert!(
+            refused.to_string().contains(&status.as_u16().to_string()),
+            "{status}: {refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_key_appears_in_no_error_message() {
+    let mail = a_mail();
+
+    // The worst case: an answer that quotes the key back.
+    let mock = MockResend::start(
+        StatusCode::UNAUTHORIZED,
+        r#"{"message":"the key re_test_key is not valid"}"#,
+    )
+    .await;
+    let refused = mock
+        .mailer()
+        .send(&mail)
+        .await
+        .expect_err("a 401 is no sent mail");
+    assert!(!refused.to_string().contains(KEY), "{refused}");
+
+    // Nobody listening.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a port");
+    let closed = format!("http://{}", listener.local_addr().expect("the address"));
+    drop(listener);
+    let refused = ResendMailer::new(KEY.into(), FROM.to_owned(), closed)
+        .send(&mail)
+        .await
+        .expect_err("nobody is listening");
+    assert!(!refused.to_string().contains(KEY), "{refused}");
+
+    // Nor where a debugger or a failed assertion would print it.
+    assert!(!format!("{:?}", mock.mailer()).contains(KEY));
+}
+
+#[test]
+fn a_key_selects_resend_and_no_key_selects_the_log_mailer() {
+    let chosen = |env, key, from| {
+        let services = Services::new(&app_config(env, key, from));
+        format!("{:?}", services.mailer)
+    };
+
+    let resend = chosen(Env::Production, Some(KEY), Some(FROM));
+    assert!(resend.starts_with("ResendMailer"), "{resend}");
+    assert!(!resend.contains(KEY), "{resend}");
+
+    // Outside production the mail keys are optional, and Resend needs both:
+    // with either one missing, the log mailer stands in.
+    for (key, from) in [(None, None), (Some(KEY), None), (None, Some(FROM))] {
+        let log = chosen(Env::Development, key, from);
+        assert!(
+            log.starts_with("LogMailer"),
+            "with key {key:?} and from {from:?}: {log}"
+        );
+    }
 }
 
 #[sqlx::test]

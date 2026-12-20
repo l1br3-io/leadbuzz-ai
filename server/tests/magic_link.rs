@@ -32,7 +32,7 @@ const CLIENT: &str = "203.0.113.7";
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// A mailer that keeps every mail it is given, or refuses them all.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct FakeMailer {
     sent: Arc<Mutex<Vec<Mail>>>,
     refuses: bool,

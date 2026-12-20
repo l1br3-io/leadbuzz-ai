@@ -22,14 +22,16 @@ const OWN_ORIGIN: &str = "http://127.0.0.1:5173";
 const TOKEN: [u8; 32] = [7; 32];
 
 fn state(pool: &PgPool, env: &str) -> AppState {
+    // Production does not start without the mail keys. They go in only there:
+    // a key is a mailer that sends to Resend, and no test reaches Resend.
+    let mail_keys = env == "production";
     AppState {
         config: Config::from_lookup(|key| match key {
             "LEADBUZZ_DATABASE_URL" => Some("postgres:///leadbuzz_test".to_owned()),
             "LEADBUZZ_PUBLIC_ORIGIN" => Some(OWN_ORIGIN.to_owned()),
             "LEADBUZZ_ENV" => Some(env.to_owned()),
-            // Production does not start without the mail keys.
-            "LEADBUZZ_RESEND_API_KEY" => Some("re_test_key".to_owned()),
-            "LEADBUZZ_EMAIL_FROM" => Some("leadbuzz <noreply@example.com>".to_owned()),
+            "LEADBUZZ_RESEND_API_KEY" => mail_keys.then(|| "re_test_key".to_owned()),
+            "LEADBUZZ_EMAIL_FROM" => mail_keys.then(|| "leadbuzz <noreply@example.com>".to_owned()),
             _ => None,
         })
         .expect("test config loads"),
