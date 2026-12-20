@@ -264,7 +264,139 @@ run_case case_caddyfile_rendered "(d) the Caddyfile renders to the spec's site b
 run_case case_install_twice "(e) a second install reloads nothing"
 run_case case_units_verify "(f) the three unit files verify"
 
-# 2. Nothing is left behind: no process from the tree, and not the tree
+# 3. scripts/deploy.sh: preflight, build, copy, install, prove
+
+# A throwaway repository as `just deploy` runs from it: scripts/deploy.sh,
+# deploy/, and the real .gitignore in place, a deploy.env, on main, clean, and
+# pushed. A bare repository beside it stands in for the remote, so "pushed" is
+# real git state; nothing leaves the machine. $fake_bin holds the commands the
+# script calls, each of which logs its calls to $deploy_calls; the fake curl
+# answers 200.
+deploy_repo="$work/deploy-repo"
+deploy_remote="$work/deploy-remote.git"
+deploy_calls="$work/deploy-calls"
+fake_bin="$work/deploy-bin"
+
+# Runs git in the throwaway repository, whatever the developer's own git
+# configuration says about identity and signing.
+repo_git() {
+    git -C "$deploy_repo" -c user.name=selftest -c user.email=selftest@leadbuzz.invalid \
+        -c commit.gpgsign=false "$@"
+}
+
+make_deploy_repo() {
+    local fake
+    rm -rf "$deploy_repo" "$deploy_remote" "$fake_bin"
+    mkdir -p "$deploy_repo/scripts" "$fake_bin"
+    cp "$repo_root/scripts/deploy.sh" "$deploy_repo/scripts/"
+    cp -r "$repo_root/deploy" "$deploy_repo/deploy"
+    cp "$repo_root/.gitignore" "$deploy_repo/.gitignore"
+    cat >"$deploy_repo/deploy.env" <<'EOF'
+DEPLOY_HOST=203.0.113.10
+DEPLOY_SSH_USER=deploy
+DEPLOY_DOMAIN=leadbuzz.example
+EOF
+    for fake in just rsync ssh; do
+        cat >"$fake_bin/$fake" <<EOF
+#!/usr/bin/env bash
+echo "$fake \$*" >>"\$FAKE_CALLS"
+EOF
+    done
+    cat >"$fake_bin/curl" <<'EOF'
+#!/usr/bin/env bash
+echo "curl $*" >>"$FAKE_CALLS"
+echo 200
+EOF
+    chmod +x "$fake_bin/"*
+
+    git init -q -b main "$deploy_repo"
+    git init -q --bare "$deploy_remote"
+    repo_git remote add origin "$deploy_remote"
+    repo_git add -A
+    repo_git commit -q -m "the build being deployed"
+    repo_git push -q -u origin main
+    : >"$deploy_calls"
+}
+
+# Runs scripts/deploy.sh from the throwaway repository with the fakes on
+# PATH. Afterwards STATUS holds the exit code, $deploy_calls what the fakes
+# were asked to do, and $work/output what the script printed.
+run_deploy() {
+    local status=0
+    PATH="$fake_bin:$PATH" FAKE_CALLS="$deploy_calls" \
+        "$deploy_repo/scripts/deploy.sh" >"$work/output" 2>&1 || status=$?
+    STATUS=$status
+}
+
+# A refusal of case (g): the exit is non-zero, the message names the check,
+# and none of the commands the script calls ran.
+assert_refused() {
+    [[ "$STATUS" -ne 0 ]] || fail "the $1 check must refuse"
+    assert_contains "$(cat "$work/output")" "$1" "the refusal must name the $1 check"
+    assert_eq "$(cat "$deploy_calls")" "" "a command ran although the $1 check refused"
+}
+
+# (g) Each failed preflight check refuses, names the check, and runs nothing
+# after it: a branch other than main, a dirty tree, an unpushed commit, and
+# a missing deploy.env.
+case_preflight_refuses() {
+    make_deploy_repo
+    repo_git checkout -q -b feature/elsewhere
+    run_deploy
+    assert_refused branch
+
+    make_deploy_repo
+    echo "uncommitted" >"$deploy_repo/uncommitted.txt"
+    run_deploy
+    assert_refused clean
+
+    make_deploy_repo
+    repo_git commit -q --allow-empty -m "not pushed"
+    run_deploy
+    assert_refused pushed
+
+    make_deploy_repo
+    rm "$deploy_repo/deploy.env"
+    run_deploy
+    assert_refused deploy.env
+}
+
+# (h) With the checks passing, build, copy, install, and prove run in order,
+# with the paths of the spec, and the last line names the commit.
+case_deploy_runs() {
+    local commit expected
+    local target=deploy@203.0.113.10
+    make_deploy_repo
+    commit=$(repo_git rev-parse HEAD)
+    run_deploy
+    assert_eq "$STATUS" 0 "the deploy"
+    expected=$(printf '%s\n' \
+        "just build" \
+        "rsync -a $deploy_repo/server/target/release/leadbuzz $target:/opt/leadbuzz/leadbuzz.new" \
+        "rsync -a $deploy_repo/deploy/ $target:/opt/leadbuzz/deploy/" \
+        "ssh $target sudo env DOMAIN=leadbuzz.example /opt/leadbuzz/deploy/remote-install.sh" \
+        "curl -sS -o /dev/null -w %{http_code} --max-time 2 https://leadbuzz.example/healthz")
+    assert_eq "$(cat "$deploy_calls")" "$expected" "the steps, in order, with the paths of the spec"
+    assert_contains "$(tail -n 1 "$work/output")" "$commit" "the last line names the deployed commit"
+    assert_contains "$(tail -n 1 "$work/output")" "200" "the last line carries the answer from /healthz"
+}
+
+run_case case_preflight_refuses "(g) each failed preflight check refuses"
+run_case case_deploy_runs "(h) a passing preflight deploys in order"
+
+# The recipe, the example, and the ignore: `just --list` shows deploy,
+# deploy.env.example sets the three variables and nothing else, and git
+# ignores deploy.env.
+just --justfile "$repo_root/justfile" --working-directory "$repo_root" --list |
+    grep -q -E '^\s+deploy$' || fail "just --list does not show deploy"
+assert_eq "$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$repo_root/deploy.env.example" | cut -d= -f1 | sort)" \
+    "DEPLOY_DOMAIN
+DEPLOY_HOST
+DEPLOY_SSH_USER" "the variables deploy.env.example sets"
+git -C "$repo_root" check-ignore -q deploy.env || fail "git does not ignore deploy.env"
+pass "the deploy recipe, deploy.env.example, and the ignore of deploy.env"
+
+# 4. Nothing is left behind: no process from the tree, and not the tree
 
 # The pattern is the tree's own random path, which no process started before
 # this test can have in its command line.

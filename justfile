@@ -234,6 +234,9 @@ e2e:
         exit 1
     fi
 
+deploy:
+    scripts/deploy.sh
+
 size-check:
     just quietly scripts/size-check.sh
 
