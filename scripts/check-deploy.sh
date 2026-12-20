@@ -2,8 +2,11 @@
 set -euo pipefail
 
 # Self-test for the deploy scripts. Every case runs against a throwaway tree
-# in a temporary directory with fake commands on PATH: no root, no systemd,
-# no network, and no real server.
+# in a temporary directory: no root, no systemd, no network, and no real
+# server. Most put fake commands on PATH. The backup cases run for real
+# instead: pg_dump reads the dev database and writes nothing to it, and the
+# dump, its offsite copy, and the dead man's listener live in the temporary
+# directory and on loopback.
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
@@ -55,8 +58,20 @@ count_calls() {
     grep -c -F -x -- "$1" "$2" || true
 }
 
+# Removes each of $work's children named in $@, and nothing else: every path
+# is under $work, and an empty $work is an error rather than the root.
+wipe() {
+    local path
+    for path in "$@"; do
+        rm -rf "${work:?}/${path:?}"
+    done
+}
+
 work=$(mktemp -d /tmp/leadbuzz-check-deploy.XXXXXX)
-trap 'rm -rf "$work"' EXIT
+# The dead man's listener of section 5, from when it is started until it is
+# stopped; a run that fails in between must not leave it running.
+ping_pid=''
+trap '[[ -z "$ping_pid" ]] || kill "$ping_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 # 1. deploy/remote-install.sh: the unit, timer, and Caddyfile, then the binary
 
@@ -709,7 +724,178 @@ DEPLOY_SSH_USER" "the variables deploy.env.example sets"
 git -C "$repo_root" check-ignore -q deploy.env || fail "git does not ignore deploy.env"
 pass "the deploy and deploy-check recipes, deploy.env.example, and the ignore of deploy.env"
 
-# 5. Nothing is left behind: no process from the tree, and not the tree
+# 5. deploy/backup.sh: dump, copy offsite, prune, ping
+
+# backup.sh runs for real, with the commands it names. pg_dump reads the dev
+# database and writes nothing to it. rclone copies to a remote that is a local
+# directory, $offsite_dir, named "offsite" in a config file of its own, so the
+# remote's root is that directory as a bucket's root is an S3 remote's. curl is
+# answered by a dead man's listener on loopback, an HTTP server whose log,
+# $ping_log, has a line a request. The dumps go to $backup_dir. The settings
+# arrive in the environment, as leadbuzz-backup.service hands them over from
+# backup.env.
+backup_script="$repo_root/deploy/backup.sh"
+backup_dir="$work/backups"
+offsite_dir="$work/offsite"
+rclone_conf="$work/rclone.conf"
+ping_root="$work/ping-root"
+ping_log="$work/ping.log"
+ping_port=''
+# The database the self-test dumps: DATABASE_URL, or the dev machine's socket.
+dev_url="${DATABASE_URL:-postgres:///leadbuzz_dev?host=/var/run/postgresql}"
+
+# An empty dump directory, an empty offsite remote, and a clear listener log.
+make_backup_tree() {
+    wipe backups offsite
+    mkdir -p "$backup_dir" "$offsite_dir"
+    printf '[offsite]\ntype = alias\nremote = %s\n' "$offsite_dir" >"$rclone_conf"
+    : >"$ping_log"
+}
+
+# A port of loopback that nothing was listening on a moment ago.
+free_port() {
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+}
+
+# Starts the dead man's listener on a free port of loopback and waits until it
+# takes connections. Its root holds an empty file a request the cases send, so
+# each is answered 200 as a dead man's service answers a ping, and its log,
+# $ping_log, has a line a request. A connection opened and closed without a
+# request is not logged, so the log still has a line a request only.
+start_ping_listener() {
+    local attempt
+    mkdir -p "$ping_root"
+    touch "$ping_root/success" "$ping_root/after-a-failed-dump" "$ping_root/after-a-failed-copy"
+    ping_port=$(free_port)
+    python3 -m http.server --bind 127.0.0.1 --directory "$ping_root" "$ping_port" >>"$ping_log" 2>&1 &
+    ping_pid=$!
+    for ((attempt = 0; attempt < 100; attempt++)); do
+        if (exec 3<>"/dev/tcp/127.0.0.1/$ping_port") 2>/dev/null; then return 0; fi
+        sleep 0.1
+    done
+    fail "the dead man's listener takes no connections"
+}
+
+stop_ping_listener() {
+    [[ -n "$ping_pid" ]] || return 0
+    kill "$ping_pid" 2>/dev/null || true
+    wait "$ping_pid" 2>/dev/null || true
+    ping_pid=''
+}
+
+# The requests the listener has logged.
+ping_count() {
+    grep -c '"GET ' "$ping_log" || true
+}
+
+# Runs backup.sh on the database URL $1, with the rclone remote $3 names in
+# its config file ("offsite" unless given), and, when $2 is given, with that
+# as the dead man's URL; without a second argument that URL is not set at all.
+# The script runs under a time zone other than UTC, so a dump named in local
+# time cannot pass. Afterwards STATUS holds the exit code and $work/output
+# what the script printed.
+run_backup() {
+    local status=0
+    local settings=(LEADBUZZ_DATABASE_URL="$1" BACKUP_RCLONE_REMOTE="${3:-offsite}"
+        DUMP_DIR="$backup_dir" RCLONE_CONF="$rclone_conf" TZ=Asia/Jakarta)
+    [[ -z "${2:-}" ]] || settings+=(BACKUP_PING_URL="$2")
+    env "${settings[@]}" "$backup_script" >"$work/output" 2>&1 || status=$?
+    STATUS=$status
+}
+
+# backup.sh takes its settings from its environment, so the unit that runs it
+# has to hand them over: it runs the backup as the backup user and reads
+# /etc/leadbuzz/backup.env itself, as root, since that file is root-only.
+case_backup_unit_hands_over_settings() {
+    local unit="$repo_root/deploy/leadbuzz-backup.service"
+    assert_line 'User=leadbuzz-backup' "$unit" "deploy/leadbuzz-backup.service must run the backup as"
+    assert_line 'EnvironmentFile=/etc/leadbuzz/backup.env' "$unit" "deploy/leadbuzz-backup.service must read the backup's settings from"
+}
+
+# deploy/backup.env.example sets the three settings and nothing else.
+case_backup_env_example() {
+    assert_eq "$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$repo_root/deploy/backup.env.example" | cut -d= -f1 | sort)" \
+        "BACKUP_PING_URL
+BACKUP_RCLONE_REMOTE
+LEADBUZZ_DATABASE_URL" "the variables backup.env.example sets"
+}
+
+# (k) After a run the dump directory holds one dump, named for the moment of
+# the run in UTC; pg_restore --list reads it, which a text dump does not pass;
+# and the offsite remote lists it and holds the same bytes.
+case_backup_round_trip() {
+    local before after dumps stamp made
+    make_backup_tree
+    before=$(date -u +%s)
+    run_backup "$dev_url"
+    after=$(date -u +%s)
+    assert_eq "$STATUS" 0 "the backup"
+    dumps=$(ls -A "$backup_dir")
+    [[ "$dumps" =~ ^leadbuzz-([0-9]{8}-[0-9]{6})\.dump$ ]] ||
+        fail "the dump directory must hold one dump named leadbuzz-<UTC timestamp>.dump; it holds: '$dumps'"
+    stamp=${BASH_REMATCH[1]}
+    made=$(date -u -d "${stamp:0:4}-${stamp:4:2}-${stamp:6:2} ${stamp:9:2}:${stamp:11:2}:${stamp:13:2}" +%s)
+    ((made >= before && made <= after)) ||
+        fail "the dump's name must stamp the run in UTC: '$dumps' names $(date -u -d "@$made" '+%Y-%m-%d %H:%M:%S'), and the run was between $(date -u -d "@$before" '+%Y-%m-%d %H:%M:%S') and $(date -u -d "@$after" '+%Y-%m-%d %H:%M:%S')"
+    pg_restore --list "$backup_dir/$dumps" >/dev/null ||
+        fail "pg_restore --list cannot read the dump"
+    assert_line "$dumps" <(rclone --config "$rclone_conf" lsf offsite:) "the offsite remote must list"
+    assert_same_file "$offsite_dir/$dumps" "$backup_dir/$dumps" "the offsite copy is not the dump"
+}
+
+# (l) A dump 8 days old is deleted and one 6 days old is kept. A file that is
+# not a dump is left alone, and pruning is local: the offsite remote keeps
+# what it was given.
+case_backup_prunes() {
+    make_backup_tree
+    touch -d '8 days ago' "$backup_dir/leadbuzz-20260101-031500.dump"
+    touch -d '6 days ago' "$backup_dir/leadbuzz-20260103-031500.dump"
+    touch -d '30 days ago' "$backup_dir/notes.txt"
+    run_backup "$dev_url"
+    assert_eq "$STATUS" 0 "the backup"
+    [[ ! -e "$backup_dir/leadbuzz-20260101-031500.dump" ]] || fail "a dump 8 days old must be deleted"
+    [[ -e "$backup_dir/leadbuzz-20260103-031500.dump" ]] || fail "a dump 6 days old must be kept"
+    [[ -e "$backup_dir/notes.txt" ]] || fail "a file that is not a dump must be kept"
+    assert_eq "$(find "$backup_dir" -mindepth 1 | wc -l | tr -d ' ')" 3 "the dump directory afterwards: the two kept files and the new dump"
+    assert_eq "$(rclone --config "$rclone_conf" lsf offsite: | wc -l | tr -d ' ')" 1 "the offsite remote afterwards: the new dump only"
+}
+
+# (m) The dead man is requested once after a success, and never without a
+# URL, nor after a failure: a database pg_dump cannot reach, or a remote the
+# config file does not name. A failed run leaves no dump behind.
+case_backup_pings() {
+    make_backup_tree
+    run_backup "$dev_url"
+    assert_eq "$STATUS" 0 "the backup without a ping URL"
+    assert_eq "$(ping_count)" 0 "the requests without a ping URL"
+
+    make_backup_tree
+    run_backup "$dev_url" "http://127.0.0.1:$ping_port/success"
+    assert_eq "$STATUS" 0 "the backup with a ping URL"
+    assert_eq "$(ping_count)" 1 "the requests after a success"
+
+    make_backup_tree
+    run_backup "postgres://nobody:nope@127.0.0.1:$(free_port)/nowhere" "http://127.0.0.1:$ping_port/after-a-failed-dump"
+    [[ "$STATUS" -ne 0 ]] || fail "a database pg_dump cannot reach must make the run exit non-zero"
+    assert_eq "$(ping_count)" 0 "the requests after a failed dump"
+    assert_eq "$(ls -A "$backup_dir")" "" "the dumps a failed run leaves behind"
+    assert_eq "$(ls -A "$offsite_dir")" "" "what a failed run copied offsite"
+
+    make_backup_tree
+    run_backup "$dev_url" "http://127.0.0.1:$ping_port/after-a-failed-copy" nowhere
+    [[ "$STATUS" -ne 0 ]] || fail "a remote the config file does not name must make the run exit non-zero"
+    assert_eq "$(ping_count)" 0 "the requests after a failed copy"
+}
+
+run_case case_backup_unit_hands_over_settings "the unit hands backup.sh its settings"
+run_case case_backup_env_example "backup.env.example sets the three settings"
+start_ping_listener
+run_case case_backup_round_trip "(k) a backup dumps, and the offsite remote lists the dump"
+run_case case_backup_prunes "(l) a dump older than 7 days is pruned, and nothing else is"
+run_case case_backup_pings "(m) the dead man is requested once after a success and never after a failure"
+stop_ping_listener
+
+# 6. Nothing is left behind: no process from the tree, and not the tree
 
 # The pattern is the tree's own random path, which no process started before
 # this test can have in its command line.
