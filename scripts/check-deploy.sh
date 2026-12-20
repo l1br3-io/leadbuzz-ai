@@ -384,19 +384,332 @@ case_deploy_runs() {
 run_case case_preflight_refuses "(g) each failed preflight check refuses"
 run_case case_deploy_runs "(h) a passing preflight deploys in order"
 
-# The recipe, the example, and the ignore: `just --list` shows deploy,
-# deploy.env.example sets the three variables and nothing else, and git
-# ignores deploy.env.
-just --justfile "$repo_root/justfile" --working-directory "$repo_root" --list |
-    grep -q -E '^\s+deploy$' || fail "just --list does not show deploy"
+# 4. scripts/deploy.sh --verify: the server report
+
+# The fake ssh runs the command it is given, so the script the report sends
+# over SSH runs in a bash on this machine: systemctl, ss, and rclone are fakes
+# answering from $server_state, sudo only drops to the user it is named, and
+# stat, find, and date read a throwaway "server" tree of real files with real
+# modes. The fake commands log their calls to $verify_calls.
+verify_bin="$work/verify-bin"
+server="$work/server"
+server_env="$server/etc/leadbuzz"
+dump_dir="$server/var/backups/leadbuzz"
+server_state="$work/server-state"
+verify_calls="$work/verify-calls"
+unit_copy="$deploy_repo/deploy/leadbuzz.service"
+dump="leadbuzz-20261219-031500.dump"
+
+# A healthy server: both environment files 0600, a dump three hours old that
+# the offsite remote lists, and every fact the fakes answer as a deploy leaves
+# it. Values are as systemctl show prints them: RestrictAddressFamilies comes
+# back in another order than the unit file writes it, SystemCallFilter as the
+# names of the syscalls it allows, CapabilityBoundingSet as nothing.
+make_server() {
+    rm -rf "$server" "$server_state"
+    mkdir -p "$server_env" "$dump_dir" "$server_state"
+    : >"$server_env/leadbuzz.env"
+    printf 'BACKUP_RCLONE_REMOTE=offsite\n' >"$server_env/backup.env"
+    chmod 600 "$server_env/leadbuzz.env" "$server_env/backup.env"
+    touch -d '3 hours ago' "$dump_dir/$dump"
+    cat >"$server_state/app.props" <<'EOF'
+UnitFileState=enabled
+Restart=always
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=read write openat
+CapabilityBoundingSet=
+UMask=0077
+ProtectHostname=no
+EOF
+    printf 'UnitFileState=enabled\n' >"$server_state/timer"
+    cat >"$server_state/backup.props" <<'EOF'
+ExecMainStatus=0
+Result=success
+ExecMainExitTimestamp=Sun 2026-12-20 03:41:02 UTC
+EOF
+    cat >"$server_state/listen" <<'EOF'
+tcp LISTEN 0 4096 [::]:80 [::]:* users:(("caddy",pid=812,fd=7))
+tcp LISTEN 0 4096 [::]:443 [::]:* users:(("caddy",pid=812,fd=9))
+udp UNCONN 0 0 [::]:443 [::]:* users:(("caddy",pid=812,fd=10))
+tcp LISTEN 0 4096 *:22 *:* users:(("sshd",pid=700,fd=3),("systemd",pid=1,fd=58))
+tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:(("leadbuzz",pid=901,fd=3))
+tcp LISTEN 0 244 127.0.0.1:5432 0.0.0.0:* users:(("postgres",pid=921,fd=5))
+EOF
+    echo "$dump" >"$server_state/offsite"
+    : >"$verify_calls"
+}
+
+# The commands the report calls. just, rsync, and curl are the deploy path's
+# fakes, so a report that ran the deploy by mistake would still touch nothing.
+make_verify_bin() {
+    local name
+    rm -rf "$verify_bin"
+    mkdir -p "$verify_bin"
+    for name in just rsync curl; do
+        cp "$fake_bin/$name" "$verify_bin/"
+    done
+    cat >"$verify_bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+echo "ssh $*" >>"$FAKE_CALLS"
+exec bash -c "$2"
+EOF
+    cat >"$verify_bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+while [[ "${1:-}" == -* ]]; do
+    [[ "$1" == -u ]] && shift
+    shift
+done
+exec "$@"
+EOF
+    cat >"$verify_bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >>"$FAKE_CALLS"
+case $2 in
+    leadbuzz.service) table="$FAKE_SERVER_STATE/app.props" ;;
+    leadbuzz-backup.timer) table="$FAKE_SERVER_STATE/timer" ;;
+    leadbuzz-backup.service) table="$FAKE_SERVER_STATE/backup.props" ;;
+    *) echo "Unit $2 could not be found." >&2; exit 4 ;;
+esac
+value_only=0
+for arg in "$@"; do
+    [[ "$arg" == --value ]] && value_only=1
+done
+next=0
+for arg in "$@"; do
+    if [[ "$next" == 1 ]]; then
+        if [[ "$value_only" == 1 ]]; then
+            grep "^$arg=" "$table" | cut -d= -f2- || true
+        else
+            grep "^$arg=" "$table" || true
+        fi
+        next=0
+    elif [[ "$arg" == -p ]]; then
+        next=1
+    fi
+done
+EOF
+    cat >"$verify_bin/ss" <<'EOF'
+#!/usr/bin/env bash
+echo "ss $*" >>"$FAKE_CALLS"
+cat "$FAKE_SERVER_STATE/listen"
+EOF
+    cat >"$verify_bin/rclone" <<'EOF'
+#!/usr/bin/env bash
+echo "rclone $*" >>"$FAKE_CALLS"
+cat "$FAKE_SERVER_STATE/offsite"
+EOF
+    chmod +x "$verify_bin/"*
+}
+
+# Runs scripts/deploy.sh --verify from the throwaway repository with the
+# server's paths pointed into the throwaway tree. Afterwards STATUS holds the
+# exit code, $work/output the six lines of the report, and $verify_calls what
+# the fake commands were asked to do.
+run_verify() {
+    local status=0
+    PATH="$verify_bin:$PATH" FAKE_CALLS="$verify_calls" FAKE_SERVER_STATE="$server_state" \
+        ENV_FILES="$server_env/leadbuzz.env $server_env/backup.env" BACKUP_ENV="$server_env/backup.env" \
+        DUMP_DIR="$dump_dir" RCLONE_CONF="$server/var/lib/leadbuzz-backup/rclone.conf" \
+        "$deploy_repo/scripts/deploy.sh" --verify >"$work/output" 2>&1 || status=$?
+    STATUS=$status
+}
+
+# The report's line $1, counting from 1.
+report_line() {
+    sed -n "${1}p" "$work/output"
+}
+
+# Fails unless the report has six lines, the lines whose numbers are the
+# arguments are the only ones that failed, and the exit is non-zero.
+assert_report_fails() {
+    local n
+    [[ "$STATUS" -ne 0 ]] || fail "the report must exit non-zero"
+    assert_eq "$(wc -l <"$work/output")" 6 "the report's line count"
+    for n in 1 2 3 4 5 6; do
+        if [[ " $* " == *" $n "* ]]; then
+            [[ "$(report_line "$n")" == FAIL\ * ]] || fail "line $n must fail: $(report_line "$n")"
+        else
+            [[ "$(report_line "$n")" == ok\ * ]] || fail "line $n must pass: $(report_line "$n")"
+        fi
+    done
+}
+
+# (i) A healthy server: six lines, one per check of the spec, in its order,
+# each ok, and the exit is 0. The facts were read over SSH as root, through
+# systemctl show and a socket listing, and the offsite listing was read as the
+# backup user, from its own rclone config.
+case_report_all_good() {
+    local n
+    make_server
+    run_verify
+    assert_eq "$STATUS" 0 "the report's exit"
+    assert_eq "$(wc -l <"$work/output")" 6 "the report's line count"
+    for n in 1 2 3 4 5 6; do
+        [[ "$(report_line "$n")" == ok\ * ]] || fail "line $n is not ok: $(report_line "$n")"
+    done
+    assert_contains "$(report_line 1)" "app unit: enabled, Restart=always" "line 1, the app unit"
+    assert_contains "$(report_line 2)" "hardening:" "line 2, the hardening"
+    assert_contains "$(report_line 2)" "SystemCallFilter: 3 syscalls allowed" "line 2 names the syscall filter it cannot compare"
+    assert_contains "$(report_line 3)" "environment files: 2 of 2 are 0600 or stricter" "line 3, the environment files"
+    assert_contains "$(report_line 4)" "listeners: 4 public sockets, held by caddy or sshd only" "line 4, the listeners"
+    assert_contains "$(report_line 5)" "backup timer: enabled, the last run exited 0" "line 5, the backup timer"
+    assert_contains "$(report_line 6)" "backup dump: $dump, 3 hours old, listed offsite" "line 6, the dump"
+    assert_eq "$(grep -c -E '^(just|rsync) ' "$verify_calls" || true)" 0 "the report must not deploy"
+    assert_contains "$(cat "$verify_calls")" "ssh deploy@203.0.113.10 sudo env " "the facts are read over SSH, as root"
+    assert_contains "$(cat "$verify_calls")" "systemctl show leadbuzz.service -p UnitFileState -p Restart -p DynamicUser" "the unit's settings are asked of systemctl show"
+    assert_contains "$(cat "$verify_calls")" "ss -lntupH" "the socket listing"
+    assert_contains "$(cat "$verify_calls")" "rclone --config $server/var/lib/leadbuzz-backup/rclone.conf lsf offsite:" "the offsite listing, read as the backup user"
+}
+
+# (j) Four faults: an environment file 0644, a hardening property the server
+# no longer reports, the app on 0.0.0.0:8080, and a dump 30 hours old. Alone,
+# each fails its own line and no other, and makes the exit non-zero; together,
+# each still fails its own line.
+case_report_faults() {
+    make_server
+    chmod 644 "$server_env/leadbuzz.env"
+    run_verify
+    assert_report_fails 3
+    assert_contains "$(report_line 3)" "leadbuzz.env is 0644" "the wide environment file"
+
+    make_server
+    sed -i '/^ProtectHome=yes$/d' "$server_state/app.props"
+    run_verify
+    assert_report_fails 2
+    assert_contains "$(report_line 2)" "ProtectHome: not reported by the server (the unit file says yes)" "the lost hardening property"
+
+    make_server
+    echo 'tcp LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("leadbuzz",pid=901,fd=4))' >>"$server_state/listen"
+    run_verify
+    assert_report_fails 4
+    assert_contains "$(report_line 4)" "0.0.0.0:8080 is leadbuzz" "the app on a wildcard address"
+
+    make_server
+    touch -d '30 hours ago' "$dump_dir/$dump"
+    run_verify
+    assert_report_fails 6
+    assert_contains "$(report_line 6)" "is 30 hours old (the limit is 26)" "the old dump"
+
+    make_server
+    chmod 644 "$server_env/leadbuzz.env"
+    sed -i '/^ProtectHome=yes$/d' "$server_state/app.props"
+    echo 'tcp LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("leadbuzz",pid=901,fd=4))' >>"$server_state/listen"
+    touch -d '30 hours ago' "$dump_dir/$dump"
+    run_verify
+    assert_report_fails 2 3 4 6
+}
+
+# (j, continued) The rest of what a line can fail on: the app unit disabled at
+# boot, a missing environment file, the timer disabled, a failed backup, a
+# backup that never ran, no dump at all, and a dump the offsite remote lacks.
+case_report_more_faults() {
+    make_server
+    sed -i 's/^UnitFileState=enabled$/UnitFileState=disabled/' "$server_state/app.props"
+    run_verify
+    assert_report_fails 1
+    assert_contains "$(report_line 1)" "UnitFileState=disabled" "the disabled app unit"
+
+    make_server
+    rm "$server_env/leadbuzz.env"
+    run_verify
+    assert_report_fails 3
+    assert_contains "$(report_line 3)" "leadbuzz.env is missing" "the missing environment file"
+
+    make_server
+    printf 'UnitFileState=disabled\n' >"$server_state/timer"
+    run_verify
+    assert_report_fails 5
+    assert_contains "$(report_line 5)" "backup timer: disabled," "the disabled timer"
+
+    make_server
+    sed -i 's/^ExecMainStatus=0$/ExecMainStatus=1/; s/^Result=success$/Result=exit-code/' "$server_state/backup.props"
+    run_verify
+    assert_report_fails 5
+    assert_contains "$(report_line 5)" "the last run failed (exit 1, exit-code)" "the failed backup"
+
+    make_server
+    sed -i '/^ExecMainExitTimestamp=/d' "$server_state/backup.props"
+    run_verify
+    assert_report_fails 5
+    assert_contains "$(report_line 5)" "the last run has not happened yet" "the backup that never ran"
+
+    make_server
+    rm "$dump_dir/$dump"
+    run_verify
+    assert_report_fails 6
+    assert_contains "$(report_line 6)" "no dump in $dump_dir" "the missing dump"
+
+    make_server
+    rm -rf "$dump_dir"
+    run_verify
+    assert_report_fails 6
+    assert_contains "$(report_line 6)" "no dump in $dump_dir" "the dump directory of a server that has not backed up yet"
+
+    make_server
+    : >"$server_state/offsite"
+    run_verify
+    assert_report_fails 6
+    assert_contains "$(report_line 6)" "not listed offsite" "the dump the offsite remote lacks"
+}
+
+# The acceptance criterion's own proof: a property the unit file gains is
+# checked without the script changing. The copy of the unit gains
+# ProtectHostname=yes; asked for it, the server answers with the default of a
+# unit without it, and the hardening line fails naming the property. With the
+# server carrying the setting too, the line passes again.
+case_added_property() {
+    cp "$repo_root/deploy/leadbuzz.service" "$unit_copy"
+    make_server
+    sed -i 's/^ProtectHome=yes$/ProtectHome=yes\nProtectHostname=yes/' "$unit_copy"
+    run_verify
+    assert_report_fails 2
+    assert_contains "$(report_line 2)" "ProtectHostname=no (the unit file says yes)" "the added property"
+    assert_contains "$(cat "$verify_calls")" "-p ProtectHostname" "the report asked the server for the added property"
+
+    echo 'ProtectHostname=yes' >>"$server_state/app.props"
+    run_verify
+    assert_eq "$STATUS" 0 "with the server carrying the added property, the report's exit"
+    assert_contains "$(report_line 2)" "ok" "with the server carrying the added property, the hardening line"
+    cp "$repo_root/deploy/leadbuzz.service" "$unit_copy"
+}
+
+make_deploy_repo
+make_verify_bin
+run_case case_report_all_good "(i) a healthy server reports six ok lines"
+run_case case_report_faults "(j) each of the four faults fails its own line"
+run_case case_report_more_faults "(j, continued) each remaining fault fails its own line"
+run_case case_added_property "a property added to a copy of the unit is checked"
+
+# The recipes, the example, and the ignore: `just --list` shows deploy and
+# deploy-check, deploy.env.example sets the three variables and nothing else,
+# and git ignores deploy.env.
+recipes=$(just --justfile "$repo_root/justfile" --working-directory "$repo_root" --list)
+grep -q -E '^\s+deploy$' <<<"$recipes" || fail "just --list does not show deploy"
+grep -q -E '^\s+deploy-check$' <<<"$recipes" || fail "just --list does not show deploy-check"
 assert_eq "$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$repo_root/deploy.env.example" | cut -d= -f1 | sort)" \
     "DEPLOY_DOMAIN
 DEPLOY_HOST
 DEPLOY_SSH_USER" "the variables deploy.env.example sets"
 git -C "$repo_root" check-ignore -q deploy.env || fail "git does not ignore deploy.env"
-pass "the deploy recipe, deploy.env.example, and the ignore of deploy.env"
+pass "the deploy and deploy-check recipes, deploy.env.example, and the ignore of deploy.env"
 
-# 4. Nothing is left behind: no process from the tree, and not the tree
+# 5. Nothing is left behind: no process from the tree, and not the tree
 
 # The pattern is the tree's own random path, which no process started before
 # this test can have in its command line.

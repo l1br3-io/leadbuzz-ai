@@ -237,6 +237,9 @@ e2e:
 deploy:
     scripts/deploy.sh
 
+deploy-check:
+    scripts/deploy.sh --verify
+
 size-check:
     just quietly scripts/size-check.sh
 
