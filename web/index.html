@@ -2,6 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <!-- A link's token is in this page's address. The policy keeps it out of
+         the Referer of every request the page makes, and still sends the
+         origin to Google's sign-in script, as Google's setup note asks. -->
+    <meta name="referrer" content="origin" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#111827" />
     <link rel="manifest" href="/manifest.webmanifest" />

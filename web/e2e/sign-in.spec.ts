@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Request } from "@playwright/test";
 
 /**
  * The server's log file, which `just e2e` hands over. There the mailer writes
@@ -128,4 +128,34 @@ test("a link asked for with another site's next lands on the home page", async (
   await expect(
     page.getByRole("heading", { level: 1, name: "leadbuzz" }),
   ).toBeVisible();
+});
+
+test("the page that holds a link's token names it to no request", async ({
+  page,
+}) => {
+  // Any token does: the page is the same for one the server never issued,
+  // and nothing is asked about it before the tap.
+  const token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  const asked: Request[] = [];
+  page.on("request", (request) => asked.push(request));
+
+  await page.goto(`/sign-in?token=${token}`);
+  await expect(page.getByRole("button", { name: "Continue" })).toBeVisible();
+
+  // The page asked for its own files from the address that holds the token,
+  // where a referrer would say so.
+  expect(
+    asked.filter((request) =>
+      /\.(js|css)$/.test(new URL(request.url()).pathname),
+    ),
+  ).not.toEqual([]);
+  const carried = await Promise.all(
+    asked.map(async (request) => ({
+      path: new URL(request.url()).pathname,
+      referer: (await request.allHeaders()).referer ?? "",
+    })),
+  );
+  expect(carried.filter((request) => request.referer.includes(token))).toEqual(
+    [],
+  );
 });
