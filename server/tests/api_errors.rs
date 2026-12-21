@@ -90,7 +90,7 @@ async fn unknown_api_path_echoes_valid_supplied_request_id_in_body_and_header() 
     let response = app
         .oneshot(
             Request::builder()
-                .uri("/api/leads/missing")
+                .uri("/api/does-not-exist")
                 .header(REQUEST_ID_HEADER, supplied)
                 .body(Body::empty())
                 .expect("build request"),

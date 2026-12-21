@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT from_status as \"from: Status\", to_status as \"to: Status\", changed_at\n           FROM lead_status_events\n           WHERE lead_id = $1\n           ORDER BY changed_at, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "from: Status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "lead_status_events",
+            "name": "from_status"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "to: Status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "lead_status_events",
+            "name": "to_status"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "changed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "lead_status_events",
+            "name": "changed_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "d87fa80fd601889a87f877cc979a72e58ba3b8902e7f0e077de74c095c437f85"
+}
