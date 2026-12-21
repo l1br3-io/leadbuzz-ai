@@ -33,6 +33,11 @@ const MINUTE: Duration = Duration::from_secs(60);
 const EMAIL_LIMIT: u32 = 3;
 const TEN_MINUTES: Duration = Duration::from_secs(10 * 60);
 
+/// Link uses one client address may make in a minute. A token cannot be
+/// guessed, so this bounds what an anonymous caller can make the server look
+/// up, and nothing more.
+const USE_LIMIT: u32 = 10;
+
 /// The longest an address can be and still be one.
 const EMAIL_MAX_LEN: usize = 254;
 /// The longest the part before the `@` can be.
@@ -301,9 +306,12 @@ pub(super) async fn request(
 /// Handles `POST /api/auth/magic-link/verify`: the link is consumed, its
 /// seller is signed in, and the answer says where to go. Anything that is not
 /// a usable token gets one 422, so a used, an expired, and an unknown link
-/// cannot be told apart.
+/// cannot be told apart. A use over the limit is refused before it costs a
+/// lookup.
 pub(super) async fn verify(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
     payload: Result<Json<VerifyLink>, JsonRejection>,
 ) -> Result<Response, AppError> {
     let not_usable = || AppError::Validation(LINK_NOT_USABLE.to_owned());
@@ -311,6 +319,11 @@ pub(super) async fn verify(
     let Ok(token) = URL_SAFE_NO_PAD.decode(&body.token) else {
         return Err(not_usable());
     };
+
+    if let Some(retry_after) = limiter.check(&format!("magic-link/verify/{ip}"), USE_LIMIT, MINUTE)
+    {
+        return Err(AppError::TooManyRequests { retry_after });
+    }
 
     // One transaction: a link is consumed only if the session it starts is written.
     let mut tx = state.db.begin().await?;

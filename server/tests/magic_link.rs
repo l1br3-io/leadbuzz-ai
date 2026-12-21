@@ -176,16 +176,22 @@ async fn stored_hashes(pool: &PgPool, email: &str) -> Vec<Vec<u8>> {
         .expect("the token rows")
 }
 
-/// A use of the link `token`.
-fn use_link(token: &str) -> Request<Body> {
+/// A use of the link `token`, as the client address `client` sends it.
+fn use_link_from(client: &str, token: &str) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri("/api/auth/magic-link/verify")
         .header(header::ORIGIN, OWN_ORIGIN)
         .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", client)
         .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
         .body(Body::from(json!({ "token": token }).to_string()))
         .expect("build request")
+}
+
+/// A use of the link `token`.
+fn use_link(token: &str) -> Request<Body> {
+    use_link_from(CLIENT, token)
 }
 
 /// Asks for a link for `email` and returns its token.
@@ -598,6 +604,45 @@ async fn a_used_an_expired_and_an_unknown_link_answer_422_with_one_message(pool:
     let sessions = count(&pool, "SELECT count(*) FROM sessions").await;
 
     assert_eq!(sessions, 1, "only the one good use started a session");
+}
+
+#[sqlx::test]
+async fn the_eleventh_use_from_one_address_in_a_minute_answers_429(pool: PgPool) {
+    let fake = Arc::new(FakeMailer::new(false));
+    let (app, clock) = app(&pool, fake.clone());
+    let unknown = URL_SAFE_NO_PAD.encode([9u8; 32]);
+
+    // Ten unknown tokens: each is looked up, and none is refused as over a limit.
+    for _ in 0..10 {
+        let refused = answer(&app, use_link(&unknown)).await;
+
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            refused.body
+        );
+    }
+    let limited = answer(&app, use_link(&unknown)).await;
+
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.code(), "rate_limited");
+    let retry_after = limited.retry_after.expect("Retry-After names the wait");
+    assert!(
+        (1..=60).contains(&retry_after),
+        "the wait is up to a minute: {retry_after}"
+    );
+
+    // The limit is the address's: the same token from elsewhere is looked up.
+    let other = answer(&app, use_link_from("198.51.100.7", &unknown)).await;
+
+    assert_eq!(other.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Once the window has passed, the address may try again.
+    clock.advance(2 * MINUTE);
+    let later = answer(&app, use_link(&unknown)).await;
+
+    assert_eq!(later.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[sqlx::test]
