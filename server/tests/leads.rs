@@ -1,5 +1,5 @@
 //! API tests of the leads: the inbox as a list, its filter, its search, and
-//! its pages; a lead's card; and the status change.
+//! its pages; a lead's card; the status change; and the notes.
 
 mod common;
 
@@ -20,6 +20,7 @@ use uuid::Uuid;
 const BAD_STATUS: &str = "status is one of new, contacted, qualified, won, lost";
 const BAD_LIMIT: &str = "limit is a whole number from 1 to 100";
 const BAD_CURSOR: &str = "the cursor is not one the app issued";
+const BAD_BODY: &str = "a note has 1 to 2000 characters";
 
 /// The counts of a seller with no leads.
 fn no_counts() -> Value {
@@ -432,12 +433,13 @@ async fn a_status_change(pool: &PgPool, lead: Uuid, from: &'static str, to: &'st
     id
 }
 
-/// A note on a lead, by `author`, the one way a note is written.
+/// A note on a lead, by `author`, the one way a note is written: its id.
 async fn a_note(pool: &PgPool, lead: Uuid, author: Author, body: &str) -> Uuid {
     let mut conn = pool.acquire().await.expect("a connection");
     add_note(&mut conn, lead, author, body)
         .await
         .expect("a note is written")
+        .id
 }
 
 /// The status change's time, moved back by `minutes`.
@@ -618,25 +620,12 @@ async fn the_card_answers_401_without_a_session(pool: PgPool) {
 
 /// `PATCH /api/leads/{id}` with `body`, as the browser sends it.
 fn set_status(cookie: Option<&str>, id: &str, body: &str) -> Request<Body> {
-    let mut request = Request::builder()
-        .method("PATCH")
-        .uri(format!("/api/leads/{id}"))
-        .header(header::ORIGIN, OWN_ORIGIN)
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(cookie) = cookie {
-        request = request.header(header::COOKIE, cookie);
-    }
-    request
-        .body(Body::from(body.to_owned()))
-        .expect("build request")
+    change("PATCH", cookie, &format!("/{id}"), Some(body))
 }
 
 /// What `PATCH /api/leads/{id}` with `body` answers.
 async fn the_status_change(pool: &PgPool, cookie: Option<&str>, id: &str, body: &str) -> Response {
-    router(state(pool, "development"))
-        .oneshot(set_status(cookie, id, body))
-        .await
-        .expect("the app responds")
+    answered(pool, set_status(cookie, id, body)).await
 }
 
 /// The lead's status, read from the database.
@@ -842,4 +831,351 @@ async fn the_status_change_answers_401_without_a_session(pool: PgPool) {
         the_status_change(&pool, None, &Uuid::now_v7().to_string(), &asking_for("won")).await;
 
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+// Notes.
+
+/// What answers a request to `/api/leads{rest}`, built by `change`.
+async fn answered(pool: &PgPool, request: Request<Body>) -> Response {
+    router(state(pool, "development"))
+        .oneshot(request)
+        .await
+        .expect("the app responds")
+}
+
+/// A request that changes `/api/leads{rest}`, as the browser sends one: with
+/// the origin the config names, and a JSON body when it has one.
+fn change(
+    method: &'static str,
+    cookie: Option<&str>,
+    rest: &str,
+    body: Option<&str>,
+) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("/api/leads{rest}"))
+        .header(header::ORIGIN, OWN_ORIGIN);
+    if body.is_some() {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    let body = body.map_or_else(Body::empty, |body| Body::from(body.to_owned()));
+    request.body(body).expect("build request")
+}
+
+/// The body that says `body`.
+fn saying(body: &str) -> String {
+    json!({ "body": body }).to_string()
+}
+
+/// A note's path under its lead.
+fn the_note(lead: Uuid, note: &str) -> String {
+    format!("/{lead}/notes/{note}")
+}
+
+/// How many notes a lead has.
+async fn notes_on(pool: &PgPool, lead: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM lead_notes WHERE lead_id = $1")
+        .bind(lead)
+        .fetch_one(pool)
+        .await
+        .expect("notes are counted")
+}
+
+/// The note's body, read from the database.
+async fn body_of(pool: &PgPool, note: Uuid) -> String {
+    sqlx::query_scalar("SELECT body FROM lead_notes WHERE id = $1")
+        .bind(note)
+        .fetch_one(pool)
+        .await
+        .expect("the body is read")
+}
+
+/// Whether the note's `updated_at` has moved past its `at`. The two start
+/// equal, and only an edit moves the first.
+async fn the_note_was_edited(pool: &PgPool, note: Uuid) -> bool {
+    sqlx::query_scalar("SELECT updated_at > created_at FROM lead_notes WHERE id = $1")
+        .bind(note)
+        .fetch_one(pool)
+        .await
+        .expect("the answer is read")
+}
+
+#[sqlx::test]
+async fn a_note_is_added_with_201_edited_with_200_and_deleted_with_204(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let lead = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+
+    let response = answered(
+        &pool,
+        change(
+            "POST",
+            Some(&cookie),
+            &format!("/{lead}/notes"),
+            Some(&saying("  Called back, no answer.  ")),
+        ),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let added = read_json(response).await;
+    assert_eq!(
+        added,
+        json!({
+            "id": added["id"],
+            "at": added["at"],
+            "author": "seller",
+            "body": "Called back, no answer.",
+            "updated_at": added["updated_at"],
+        }),
+        "the note comes back trimmed"
+    );
+    let note: Uuid = added["id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .expect("a uuid");
+    let path = the_note(lead, &note.to_string());
+    let card = read_json(the_card(&pool, &cookie, &lead.to_string()).await).await;
+    assert_eq!(
+        card["timeline"],
+        json!([
+            { "kind": "arrived", "at": card["created_at"], "source": "web_form", "campaign": null },
+            { "kind": "note", "id": added["id"], "at": added["at"], "author": "seller",
+              "body": "Called back, no answer.", "updated_at": added["updated_at"] }
+        ]),
+        "the card shows the note"
+    );
+
+    let response = answered(
+        &pool,
+        change(
+            "PATCH",
+            Some(&cookie),
+            &path,
+            Some(&saying(" Called again: still interested. ")),
+        ),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let edited = read_json(response).await;
+    assert_eq!(
+        edited,
+        json!({
+            "id": added["id"],
+            "at": added["at"],
+            "author": "seller",
+            "body": "Called again: still interested.",
+            "updated_at": edited["updated_at"],
+        }),
+        "the edit keeps the note's id and its time, and comes back trimmed"
+    );
+    assert!(the_note_was_edited(&pool, note).await);
+    let card = read_json(the_card(&pool, &cookie, &lead.to_string()).await).await;
+    assert_eq!(
+        card["timeline"][1]["body"],
+        "Called again: still interested."
+    );
+    assert_eq!(card["timeline"][1]["updated_at"], edited["updated_at"]);
+
+    let response = answered(&pool, change("DELETE", Some(&cookie), &path, None)).await;
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(notes_on(&pool, lead).await, 0);
+    let card = read_json(the_card(&pool, &cookie, &lead.to_string()).await).await;
+    assert_eq!(
+        card["timeline"].as_array().expect("a timeline").len(),
+        1,
+        "the arrival alone is left: {}",
+        card["timeline"]
+    );
+
+    // Gone is gone: the same request again does not find the note.
+    let response = answered(&pool, change("DELETE", Some(&cookie), &path, None)).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn a_body_that_is_not_one_to_two_thousand_characters_answers_422(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let lead = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+    let two_thousand = "a".repeat(2000);
+
+    let response = answered(
+        &pool,
+        change(
+            "POST",
+            Some(&cookie),
+            &format!("/{lead}/notes"),
+            Some(&saying(&two_thousand)),
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "two thousand characters are a note"
+    );
+    let note = read_json(response).await["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+
+    for body in [
+        saying(""),
+        saying("   "),
+        saying("\n\t "),
+        saying(&"a".repeat(2001)),
+        r#"{}"#.to_owned(),
+        r#"{"body":3}"#.to_owned(),
+        r#"not json"#.to_owned(),
+    ] {
+        // Each goes where a body is read: adding one, and editing the one there is.
+        let response = answered(
+            &pool,
+            change(
+                "POST",
+                Some(&cookie),
+                &format!("/{lead}/notes"),
+                Some(&body),
+            ),
+        )
+        .await;
+        expect_422(response, BAD_BODY, &format!("POST with {body}")).await;
+        let response = answered(
+            &pool,
+            change("PATCH", Some(&cookie), &the_note(lead, &note), Some(&body)),
+        )
+        .await;
+        expect_422(response, BAD_BODY, &format!("PATCH with {body}")).await;
+    }
+    assert_eq!(notes_on(&pool, lead).await, 1, "nothing more was written");
+    let note: Uuid = note.parse().expect("a uuid");
+    assert_eq!(
+        body_of(&pool, note).await,
+        two_thousand,
+        "the note is as it was"
+    );
+    assert!(!the_note_was_edited(&pool, note).await);
+}
+
+#[sqlx::test]
+async fn a_system_note_answers_403_to_an_edit_and_a_delete(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let lead = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+    // What the app writes when the person writes again on an open card.
+    let note = a_note(&pool, lead, Author::System, "Is it still available?").await;
+    let path = the_note(lead, &note.to_string());
+
+    let response = answered(
+        &pool,
+        change("PATCH", Some(&cookie), &path, Some(&saying("Rewritten."))),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = read_json(response).await;
+    assert_eq!(body["error"]["code"], "forbidden");
+    let response = answered(&pool, change("DELETE", Some(&cookie), &path, None)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    assert_eq!(body_of(&pool, note).await, "Is it still available?");
+    assert!(!the_note_was_edited(&pool, note).await);
+    assert_eq!(notes_on(&pool, lead).await, 1);
+}
+
+#[sqlx::test]
+async fn another_seller_s_lead_and_another_seller_s_note_answer_404(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let (_, bob) = signed_in(&pool, "bob@example.com").await;
+    let mine = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+    let theirs = a_lead(&pool, bob.id, "Edsger Dijkstra", "+31201234567").await;
+    let their_note = a_note(&pool, theirs, Author::Seller, "Bob's note").await;
+    let nobodys = Uuid::now_v7();
+
+    for (lead, note) in [
+        (theirs, their_note),
+        (theirs, nobodys),
+        (mine, their_note),
+        (mine, nobodys),
+    ] {
+        let path = the_note(lead, &note.to_string());
+        for (method, body) in [("PATCH", Some(saying("Mine now."))), ("DELETE", None)] {
+            let response =
+                answered(&pool, change(method, Some(&cookie), &path, body.as_deref())).await;
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            let body = read_json(response).await;
+            assert_eq!(body["error"]["code"], "not_found", "{method} {path}");
+        }
+    }
+    for lead in [theirs, nobodys] {
+        let response = answered(
+            &pool,
+            change(
+                "POST",
+                Some(&cookie),
+                &format!("/{lead}/notes"),
+                Some(&saying("Not mine.")),
+            ),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "POST on {lead}");
+        let body = read_json(response).await;
+        assert_eq!(body["error"]["code"], "not_found", "POST on {lead}");
+    }
+    for path in [
+        "/not-a-lead/notes/00000000-0000-0000-0000-000000000000".to_owned(),
+        format!("/{mine}/notes/not-a-note"),
+    ] {
+        let response = answered(&pool, change("DELETE", Some(&cookie), &path, None)).await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+
+    assert_eq!(body_of(&pool, their_note).await, "Bob's note");
+    assert_eq!(
+        notes_on(&pool, theirs).await,
+        1,
+        "nothing was added to another seller's lead"
+    );
+    assert_eq!(notes_on(&pool, mine).await, 0);
+}
+
+#[sqlx::test]
+async fn the_note_routes_answer_401_without_a_session(pool: PgPool) {
+    let lead = Uuid::now_v7();
+    let note = Uuid::now_v7();
+
+    for request in [
+        change(
+            "POST",
+            None,
+            &format!("/{lead}/notes"),
+            Some(&saying("No one.")),
+        ),
+        change(
+            "PATCH",
+            None,
+            &the_note(lead, &note.to_string()),
+            Some(&saying("No one.")),
+        ),
+        change("DELETE", None, &the_note(lead, &note.to_string()), None),
+    ] {
+        let response = answered(&pool, request).await;
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM lead_notes")
+            .fetch_one(&pool)
+            .await
+            .expect("notes are counted"),
+        0
+    );
 }

@@ -56,6 +56,19 @@ impl<'r> sqlx::Decode<'r, Postgres> for Author {
     }
 }
 
+/// A note, as the API sends it back and as a card's timeline shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export_to = "Note.ts")]
+pub struct Note {
+    pub id: Uuid,
+    /// When the note was written.
+    pub at: DateTime<Utc>,
+    pub author: Author,
+    pub body: String,
+    /// When the note last changed, which an edit alone moves from `at`.
+    pub updated_at: DateTime<Utc>,
+}
+
 /// One entry of a card's timeline: the lead's arrival, a change of its
 /// status, or a note on it.
 #[derive(Debug, Serialize, TS)]
@@ -73,20 +86,15 @@ pub enum TimelineItem {
         from: Status,
         to: Status,
     },
-    Note {
-        id: Uuid,
-        at: DateTime<Utc>,
-        author: Author,
-        body: String,
-        updated_at: DateTime<Utc>,
-    },
+    Note(Note),
 }
 
 impl TimelineItem {
     /// When the entry happened.
     fn at(&self) -> DateTime<Utc> {
         match self {
-            Self::Arrived { at, .. } | Self::Status { at, .. } | Self::Note { at, .. } => *at,
+            Self::Arrived { at, .. } | Self::Status { at, .. } => *at,
+            Self::Note(note) => note.at,
         }
     }
 }
@@ -107,8 +115,9 @@ pub(super) async fn of(
     )
     .fetch_all(&mut *tx)
     .await?;
-    let notes = sqlx::query!(
-        r#"SELECT id, author as "author: Author", body, created_at, updated_at
+    let notes = sqlx::query_as!(
+        Note,
+        r#"SELECT id, created_at as "at", author as "author: Author", body, updated_at
            FROM lead_notes
            WHERE lead_id = $1
            ORDER BY created_at, id"#,
@@ -124,13 +133,7 @@ pub(super) async fn of(
             from: change.from.unwrap_or(Status::New),
             to: change.to,
         })
-        .chain(notes.into_iter().map(|note| TimelineItem::Note {
-            id: note.id,
-            at: note.created_at,
-            author: note.author,
-            body: note.body,
-            updated_at: note.updated_at,
-        }))
+        .chain(notes.into_iter().map(TimelineItem::Note))
         .collect();
     // Stable, so a change and a note at one time stay in the order they were read.
     entries.sort_by_key(TimelineItem::at);
@@ -144,6 +147,8 @@ pub(super) async fn of(
     timeline.extend(entries);
     Ok(timeline)
 }
+
+// The status.
 
 /// The refusal of a change that would give one person two open cards.
 pub const CARD_OPEN: &str = "this person already has an open card";
@@ -241,23 +246,155 @@ pub async fn set_status(
     Ok(Some(Setting::Changed))
 }
 
-/// Adds a note to a lead on the caller's transaction, and returns its id. The
-/// caller has already checked that the lead is the caller's to write on.
+// Notes.
+
+/// The most characters a note has, once trimmed.
+pub const NOTE_MAX_CHARS: usize = 2000;
+
+/// The refusal of a body that is not a note.
+pub const BAD_BODY: &str = "a note has 1 to 2000 characters";
+
+/// Why a note could not be written as asked.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum NoteError {
+    /// The body has no character once trimmed, or more than
+    /// [`NOTE_MAX_CHARS`]. Nothing was written.
+    #[error("{BAD_BODY}")]
+    NotABody,
+    /// The lead is not the seller's, or it has no such note. The two are one
+    /// answer, so that another seller's notes stay uncounted.
+    #[error("not found")]
+    NoSuch,
+    /// The note is the app's record of a repeat submission. It stays as it
+    /// was written.
+    #[error("a system note stays as it was written")]
+    System,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+impl From<NoteError> for AppError {
+    fn from(error: NoteError) -> Self {
+        match error {
+            NoteError::NotABody => Self::Validation(BAD_BODY.to_owned()),
+            NoteError::NoSuch => Self::NotFound,
+            NoteError::System => Self::Forbidden,
+            NoteError::Database(error) => Self::from(error),
+        }
+    }
+}
+
+/// The body of a note: what was sent, trimmed. It is refused when what is
+/// left is not one to [`NOTE_MAX_CHARS`] characters.
+pub fn normalize_body(raw: &str) -> Result<String, NoteError> {
+    let body = raw.trim();
+    if body.is_empty() || body.chars().count() > NOTE_MAX_CHARS {
+        return Err(NoteError::NotABody);
+    }
+    Ok(body.to_owned())
+}
+
+/// Whether `lead_id` is a lead of the seller's, with the lead's row locked for
+/// the transaction: a write on a lead starts here.
+pub(super) async fn the_sellers_lead(
+    tx: &mut PgConnection,
+    seller_id: Uuid,
+    lead_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar!(
+        "SELECT 1 FROM leads WHERE id = $1 AND seller_id = $2 FOR UPDATE",
+        lead_id,
+        seller_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .is_some())
+}
+
+/// The note `note_id` of the lead `lead_id`, locked for the transaction.
+async fn the_note(tx: &mut PgConnection, lead_id: Uuid, note_id: Uuid) -> Result<Note, NoteError> {
+    sqlx::query_as!(
+        Note,
+        r#"SELECT id, created_at as "at", author as "author: Author", body, updated_at
+           FROM lead_notes
+           WHERE id = $1 AND lead_id = $2
+           FOR UPDATE"#,
+        note_id,
+        lead_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(NoteError::NoSuch)
+}
+
+/// Adds a note to a lead on the caller's transaction, and returns the note.
+/// The caller has already checked that the lead is the caller's to write on.
 pub async fn add_note(
     tx: &mut PgConnection,
     lead_id: Uuid,
     author: Author,
     body: &str,
-) -> Result<Uuid, sqlx::Error> {
-    let id = Uuid::now_v7();
-    sqlx::query!(
-        "INSERT INTO lead_notes (id, lead_id, author, body) VALUES ($1, $2, $3, $4)",
-        id,
+) -> Result<Note, sqlx::Error> {
+    sqlx::query_as!(
+        Note,
+        r#"INSERT INTO lead_notes (id, lead_id, author, body)
+           VALUES ($1, $2, $3, $4)
+           RETURNING id, created_at as "at", author as "author: Author", body, updated_at"#,
+        Uuid::now_v7(),
         lead_id,
         author.as_str(),
         body,
     )
-    .execute(&mut *tx)
-    .await?;
-    Ok(id)
+    .fetch_one(&mut *tx)
+    .await
+}
+
+/// Rewrites the seller's note on a lead, on the caller's transaction, and
+/// returns it as it is now.
+pub async fn edit_note(
+    tx: &mut PgConnection,
+    seller_id: Uuid,
+    lead_id: Uuid,
+    note_id: Uuid,
+    body: &str,
+) -> Result<Note, NoteError> {
+    if !the_sellers_lead(tx, seller_id, lead_id).await? {
+        return Err(NoteError::NoSuch);
+    }
+    let note = the_note(tx, lead_id, note_id).await?;
+    if note.author == Author::System {
+        return Err(NoteError::System);
+    }
+    sqlx::query_as!(
+        Note,
+        r#"UPDATE lead_notes SET body = $1, updated_at = now()
+           WHERE id = $2
+           RETURNING id, created_at as "at", author as "author: Author", body, updated_at"#,
+        body,
+        note_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(NoteError::NoSuch)
+}
+
+/// Deletes the seller's note from a lead, on the caller's transaction.
+pub async fn delete_note(
+    tx: &mut PgConnection,
+    seller_id: Uuid,
+    lead_id: Uuid,
+    note_id: Uuid,
+) -> Result<(), NoteError> {
+    if !the_sellers_lead(tx, seller_id, lead_id).await? {
+        return Err(NoteError::NoSuch);
+    }
+    let note = the_note(tx, lead_id, note_id).await?;
+    if note.author == Author::System {
+        return Err(NoteError::System);
+    }
+    sqlx::query!("DELETE FROM lead_notes WHERE id = $1", note_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
 }

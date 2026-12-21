@@ -6,4 +6,8 @@ import type { Status } from "./Status";
  * A lead in full: the list's lead, with what the person wrote and when the
  * card last changed.
  */
-export type Lead = { id: string, name: string, phone: string, source: Source, campaign: string | null, status: Status, created_at: string, message: string, updated_at: string, };
+export type Lead = { id: string, name: string, phone: string, source: Source, campaign: string | null, status: Status, created_at: string, message: string, 
+/**
+ * When the lead was made, or its status last changed.
+ */
+updated_at: string, };

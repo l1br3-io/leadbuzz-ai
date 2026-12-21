@@ -15,11 +15,11 @@ use uuid::Uuid;
 
 use super::intake::{ARRIVED, InboundLead, Ingested, InvalidLead, LeadsError, Source, ingest};
 use super::lead::{
-    Lead, LeadCard, LeadCounts, LeadItem, LeadPage, Search, Status, StatusChange, decode_cursor,
-    encode_cursor, get_lead,
+    Lead, LeadCard, LeadCounts, LeadItem, LeadPage, NoteBody, Search, Status, StatusChange,
+    decode_cursor, encode_cursor, get_lead,
 };
 use super::phone::{is_e164, normalize_phone};
-use super::timeline::{Author, Setting, StatusError, TimelineItem, set_status};
+use super::timeline::{Author, Note, Setting, StatusError, TimelineItem, set_status};
 
 // The intake, on a database. Each test has its own database.
 
@@ -828,6 +828,8 @@ fn exported_types() -> Vec<Exported> {
         ("Lead", Lead::export),
         ("LeadCard", LeadCard::export),
         ("StatusChange", StatusChange::export),
+        ("Note", Note::export),
+        ("NoteBody", NoteBody::export),
     ]
 }
 

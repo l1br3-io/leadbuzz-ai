@@ -10,4 +10,8 @@ export type LeadCard = {
 /**
  * In time order, the arrival first.
  */
-timeline: Array<TimelineItem>, id: string, name: string, phone: string, source: Source, campaign: string | null, status: Status, created_at: string, message: string, updated_at: string, };
+timeline: Array<TimelineItem>, id: string, name: string, phone: string, source: Source, campaign: string | null, status: Status, created_at: string, message: string, 
+/**
+ * When the lead was made, or its status last changed.
+ */
+updated_at: string, };

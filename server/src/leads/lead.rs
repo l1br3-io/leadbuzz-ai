@@ -1,5 +1,5 @@
-//! A lead as the API shows it: the pages of the inbox, a lead's card, and the
-//! change of its status.
+//! A lead as the API shows it: the pages of the inbox, a lead's card, the
+//! change of its status, and its notes.
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
@@ -14,7 +14,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use super::intake::Source;
-use super::timeline::{self, Setting, TimelineItem};
+use super::timeline::{self, Author, Note, Setting, TimelineItem};
 use crate::AppError;
 use crate::AppState;
 use crate::identity::auth::CurrentSeller;
@@ -137,6 +137,7 @@ pub struct Lead {
     pub status: Status,
     pub created_at: DateTime<Utc>,
     pub message: String,
+    /// When the lead was made, or its status last changed.
     pub updated_at: DateTime<Utc>,
 }
 
@@ -385,5 +386,76 @@ pub(super) async fn change_status(
         Some(Setting::Unchanged) => {}
         None => return Err(AppError::NotFound),
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What `POST /api/leads/{id}/notes` and a note's `PATCH` are sent: the
+/// note's body.
+#[derive(Debug, Deserialize, TS)]
+#[ts(export_to = "NoteBody.ts")]
+pub struct NoteBody {
+    pub body: String,
+}
+
+/// The ids in the path of a note: its lead's, and its own.
+#[derive(Debug, Deserialize)]
+pub(super) struct NotePath {
+    id: Uuid,
+    note_id: Uuid,
+}
+
+/// The body that was sent, trimmed and checked, or 422 for whatever was wrong
+/// with it.
+fn a_body(payload: Result<Json<NoteBody>, JsonRejection>) -> Result<String, AppError> {
+    let Json(sent) = payload.map_err(|_| AppError::Validation(timeline::BAD_BODY.to_owned()))?;
+    Ok(timeline::normalize_body(&sent.body)?)
+}
+
+/// Handles `POST /api/leads/{id}/notes`: a note of the signed-in seller's is
+/// added to the lead, and comes back as the card shows it.
+pub(super) async fn add_note(
+    State(state): State<AppState>,
+    CurrentSeller(seller): CurrentSeller,
+    id: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<NoteBody>, JsonRejection>,
+) -> Result<(StatusCode, Json<Note>), AppError> {
+    let body = a_body(payload)?;
+    let Path(lead_id) = id.map_err(|_| AppError::NotFound)?;
+    let mut tx = state.db.begin().await?;
+    if !timeline::the_sellers_lead(&mut tx, seller.id, lead_id).await? {
+        return Err(AppError::NotFound);
+    }
+    let note = timeline::add_note(&mut tx, lead_id, Author::Seller, &body).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(note)))
+}
+
+/// Handles `PATCH /api/leads/{id}/notes/{note_id}`: the signed-in seller's
+/// own note says something else, and comes back as it is now.
+pub(super) async fn edit_note(
+    State(state): State<AppState>,
+    CurrentSeller(seller): CurrentSeller,
+    path: Result<Path<NotePath>, PathRejection>,
+    payload: Result<Json<NoteBody>, JsonRejection>,
+) -> Result<Json<Note>, AppError> {
+    let body = a_body(payload)?;
+    let Path(path) = path.map_err(|_| AppError::NotFound)?;
+    let mut tx = state.db.begin().await?;
+    let note = timeline::edit_note(&mut tx, seller.id, path.id, path.note_id, &body).await?;
+    tx.commit().await?;
+    Ok(Json(note))
+}
+
+/// Handles `DELETE /api/leads/{id}/notes/{note_id}`: the signed-in seller's
+/// own note goes.
+pub(super) async fn delete_note(
+    State(state): State<AppState>,
+    CurrentSeller(seller): CurrentSeller,
+    path: Result<Path<NotePath>, PathRejection>,
+) -> Result<StatusCode, AppError> {
+    let Path(path) = path.map_err(|_| AppError::NotFound)?;
+    let mut tx = state.db.begin().await?;
+    timeline::delete_note(&mut tx, seller.id, path.id, path.note_id).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
