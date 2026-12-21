@@ -21,7 +21,9 @@ use sqlx::PgConnection;
 use tokio::sync::Mutex;
 use ts_rs::TS;
 
+use super::client_ip::ClientIp;
 use super::magic_link::normalize_email;
+use super::rate_limit::RateLimiter;
 use super::seller;
 use super::session;
 use crate::AppError;
@@ -33,6 +35,12 @@ pub const GOOGLE_KEYS: &str = "https://www.googleapis.com/oauth2/v3/certs";
 
 /// The cookie Google's script writes, whose value the credential POST carries.
 const CSRF_COOKIE: &str = "g_csrf_token";
+
+/// Sign-ins with Google one client address may make in a minute. A credential
+/// cannot be forged, so this bounds what an anonymous caller can make the
+/// server verify, and nothing more.
+const ADDRESS_LIMIT: u32 = 10;
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// Who Google signs ID tokens as, either way round.
 const ISSUERS: [&str; 2] = ["accounts.google.com", "https://accounts.google.com"];
@@ -504,8 +512,11 @@ pub(super) async fn config(State(state): State<AppState>) -> Json<AuthConfig> {
 
 /// Handles `POST /api/auth/google`, where Google's button sends the seller.
 /// A verified credential signs its account in, and the browser lands on `/`.
+/// A sign-in over the limit is refused before a key is read.
 pub(super) async fn sign_in(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
     Extension(keys): Extension<Arc<dyn KeySource>>,
     headers: HeaderMap,
     payload: Result<Form<Credential>, FormRejection>,
@@ -525,6 +536,10 @@ pub(super) async fn sign_in(
     let Some(client_id) = state.config.google_client_id.as_deref() else {
         return Err(AppError::NotFound);
     };
+
+    if let Some(retry_after) = limiter.check(&format!("google/{ip}"), ADDRESS_LIMIT, MINUTE) {
+        return Err(AppError::TooManyRequests { retry_after });
+    }
     let Some(credential) = body
         .credential
         .as_deref()

@@ -1,11 +1,14 @@
 //! API tests of Google sign-in: the credential Google's button POSTs back,
 //! and every way it is refused.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use aws_lc_rs::encoding::AsDer;
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::connect_info::ConnectInfo;
 use axum::http::{HeaderName, Request, StatusCode, header};
 use axum::response::Response;
 use chrono::Utc;
@@ -15,6 +18,7 @@ use leadbuzz::AppState;
 use leadbuzz::config::Config;
 use leadbuzz::identity;
 use leadbuzz::identity::google::{KeyError, KeySource, Keys};
+use leadbuzz::identity::rate_limit::{FakeClock, RateLimiter};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -28,6 +32,11 @@ const CLIENT_ID: &str = "123456789012-abc.apps.googleusercontent.com";
 
 /// The CSRF token of a POST, in its body and in its cookie.
 const CSRF: &str = "4f1c9a7d2e";
+
+/// The address every request comes from, as the proxy on loopback reports it.
+const CLIENT: &str = "203.0.113.7";
+
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// A key pair as Google's test set has it: the private key the tests sign
 /// with, and the id its public key is published under.
@@ -139,6 +148,16 @@ impl KeySource for NoKeys {
 }
 
 fn app(pool: &PgPool, env: &str, client_id: Option<&str>, keys: Arc<dyn KeySource>) -> Router {
+    app_with_clock(pool, env, client_id, keys).0
+}
+
+/// The `/api` router, on a limiter clock the test moves.
+fn app_with_clock(
+    pool: &PgPool,
+    env: &str,
+    client_id: Option<&str>,
+    keys: Arc<dyn KeySource>,
+) -> (Router, Arc<FakeClock>) {
     // Production does not start without the mail keys. They go in only there:
     // a key is a mailer that sends to Resend, and no test reaches Resend.
     let production = env == "production";
@@ -157,13 +176,15 @@ fn app(pool: &PgPool, env: &str, client_id: Option<&str>, keys: Arc<dyn KeySourc
         .expect("test config loads"),
         db: pool.clone(),
     };
+    let clock = Arc::new(FakeClock::default());
     let services = identity::Services {
         keys,
+        limiter: Arc::new(RateLimiter::with_clock(clock.clone())),
         ..identity::Services::new(&state.config)
     };
     let api = leadbuzz::api_router(&state, Router::new().merge(identity::routes(services)));
 
-    Router::new().nest("/api", api).with_state(state)
+    (Router::new().nest("/api", api).with_state(state), clock)
 }
 
 /// The `/api` router with Google on, verifying against the test's key set.
@@ -179,10 +200,17 @@ fn with_google(pool: &PgPool) -> Router {
 /// The POST Google's button sends: `form` as its body, and `cookie_csrf` as
 /// the CSRF token in its cookie when it has one.
 fn google_post(form: &str, cookie_csrf: Option<&str>) -> Request<Body> {
+    google_post_from(CLIENT, form, cookie_csrf)
+}
+
+/// The same POST, as the client address `client` sends it.
+fn google_post_from(client: &str, form: &str, cookie_csrf: Option<&str>) -> Request<Body> {
     let mut request = Request::builder()
         .method("POST")
         .uri("/api/auth/google")
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("x-forwarded-for", client)
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
     if let Some(token) = cookie_csrf {
         // Another cookie comes first, as it does once the browser has a session.
         request = request.header(header::COOKIE, format!("other=1; g_csrf_token={token}"));
@@ -215,6 +243,7 @@ struct Answer {
     location: Option<String>,
     set_cookie: Option<String>,
     content_type: Option<String>,
+    retry_after: Option<u64>,
     body: String,
 }
 
@@ -254,6 +283,11 @@ async fn send(router: &Router, request: Request<Body>) -> Answer {
     let location = header_of(&response, header::LOCATION);
     let set_cookie = header_of(&response, header::SET_COOKIE);
     let content_type = header_of(&response, header::CONTENT_TYPE);
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("read body");
@@ -263,6 +297,7 @@ async fn send(router: &Router, request: Request<Body>) -> Answer {
         location,
         set_cookie,
         content_type,
+        retry_after,
         body: String::from_utf8_lossy(&bytes).into_owned(),
     }
 }
@@ -870,4 +905,49 @@ async fn when_the_keys_cannot_be_read_the_endpoint_answers_503(pool: PgPool) {
         0,
         "the credential is not spent on a failure"
     );
+}
+
+#[sqlx::test]
+async fn the_eleventh_sign_in_from_one_address_in_a_minute_answers_429(pool: PgPool) {
+    // With a key source that cannot be reached: the limit comes before any
+    // key is read, so a request under it answers 503 and one over it 429.
+    let (router, clock) = app_with_clock(&pool, "development", Some(CLIENT_ID), Arc::new(NoKeys));
+    let credential = signed(&PUBLISHED, &claims("google-sub-1", "ada@gmail.com"));
+
+    for attempt in 1..=10 {
+        let answer = send(&router, sign_in_with(&credential)).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attempt {attempt} is under the limit: {}",
+            answer.body
+        );
+    }
+    let limited = send(&router, sign_in_with(&credential)).await;
+
+    assert_eq!(
+        limited.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        limited.body
+    );
+    assert_eq!(limited.json()["error"]["code"], "rate_limited");
+    let retry_after = limited.retry_after.expect("Retry-After names the wait");
+    assert!(
+        (1..=60).contains(&retry_after),
+        "the wait is up to a minute: {retry_after}"
+    );
+    assert!(limited.set_cookie.is_none(), "no session");
+
+    // The limit is the address's: the same POST from elsewhere reads the keys.
+    let form = format!("credential={credential}&g_csrf_token={CSRF}");
+    let other = send(&router, google_post_from("198.51.100.7", &form, Some(CSRF))).await;
+
+    assert_eq!(other.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Once the window has passed, the address may try again.
+    clock.advance(2 * MINUTE);
+    let later = send(&router, sign_in_with(&credential)).await;
+
+    assert_eq!(later.status, StatusCode::SERVICE_UNAVAILABLE);
 }
