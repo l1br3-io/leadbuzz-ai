@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use leadbuzz::config::{Config, Env, LogFormat};
+use leadbuzz::config::Config;
 use leadbuzz::health::Health;
 use leadbuzz::{AppState, router};
 use sqlx::PgPool;
@@ -13,12 +13,12 @@ use tower::ServiceExt;
 
 fn test_state(db: PgPool) -> AppState {
     AppState {
-        config: Config {
-            database_url: "postgres:///leadbuzz_test".to_owned(),
-            bind_addr: "127.0.0.1:0".parse().expect("valid socket addr"),
-            env: Env::Development,
-            log_format: LogFormat::Pretty,
-        },
+        config: Config::from_lookup(|key| match key {
+            "LEADBUZZ_DATABASE_URL" => Some("postgres:///leadbuzz_test".to_owned()),
+            "LEADBUZZ_PUBLIC_ORIGIN" => Some("http://127.0.0.1:5173".to_owned()),
+            _ => None,
+        })
+        .expect("test config loads"),
         db,
     }
 }
@@ -165,6 +165,28 @@ fn binary_exits_nonzero_without_database_url_naming_key() {
     );
 }
 
+#[test]
+fn binary_exits_nonzero_without_public_origin_naming_key() {
+    let workdir = unique_temp_dir("missing-origin");
+    let output = Command::new(env!("CARGO_BIN_EXE_leadbuzz"))
+        .current_dir(&workdir)
+        .env("LEADBUZZ_DATABASE_URL", test_database_url())
+        .env_remove("LEADBUZZ_PUBLIC_ORIGIN")
+        .output()
+        .expect("run leadbuzz binary");
+    let _ = std::fs::remove_dir_all(&workdir);
+
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit without LEADBUZZ_PUBLIC_ORIGIN"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LEADBUZZ_PUBLIC_ORIGIN"),
+        "expected stderr to name LEADBUZZ_PUBLIC_ORIGIN, got: {stderr}"
+    );
+}
+
 #[tokio::test]
 async fn binary_logs_listen_addr_and_exits_zero_on_sigterm() {
     let workdir = unique_temp_dir("sigterm");
@@ -179,6 +201,7 @@ async fn binary_logs_listen_addr_and_exits_zero_on_sigterm() {
         .current_dir(&workdir)
         .env("LEADBUZZ_DATABASE_URL", &db_url)
         .env("LEADBUZZ_BIND_ADDR", &bind_addr)
+        .env("LEADBUZZ_PUBLIC_ORIGIN", format!("http://{bind_addr}"))
         .env("LEADBUZZ_ENV", "development")
         .env("LEADBUZZ_LOG_FORMAT", "json")
         .stdout(Stdio::piped())

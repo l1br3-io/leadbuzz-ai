@@ -1,11 +1,12 @@
 //! Application error responses and request-id correlation middleware.
 
 use std::future::Future;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use axum::http::header::{HeaderMap, HeaderName, HeaderValue};
+use axum::http::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
@@ -36,6 +37,18 @@ pub enum AppError {
     Database(String),
     #[error("internal error: {0}")]
     Internal(String),
+    /// No valid session: 401 `unauthorized`.
+    #[error("sign in required")]
+    Unauthorized,
+    /// The request is not allowed from where it came: 403 `forbidden`.
+    #[error("request not allowed")]
+    Forbidden,
+    /// A limit was hit: 429 `rate_limited`, with `Retry-After` in seconds.
+    #[error("too many requests, retry after {retry_after:?}")]
+    TooManyRequests { retry_after: Duration },
+    /// A service the app depends on failed: 503 `unavailable`.
+    #[error("service unavailable")]
+    Unavailable,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,6 +96,27 @@ impl AppError {
                     "internal server error".to_owned(),
                 )
             }
+            // The four below are the client's doing, so they are not logged.
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "sign in required".to_owned(),
+            ),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "request not allowed".to_owned(),
+            ),
+            Self::TooManyRequests { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many requests".to_owned(),
+            ),
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "service unavailable".to_owned(),
+            ),
         }
     }
 }
@@ -99,6 +133,10 @@ impl From<sqlx::Error> for AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let request_id = current_request_id();
+        let retry_after = match &self {
+            Self::TooManyRequests { retry_after } => Some(*retry_after),
+            _ => None,
+        };
         let (status, code, message) = self.code_and_message(&request_id);
         let body = ErrorEnvelope {
             error: ErrorBody {
@@ -107,8 +145,22 @@ impl IntoResponse for AppError {
                 request_id,
             },
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Some(retry_after) = retry_after {
+            let seconds = retry_after_seconds(retry_after);
+            response.headers_mut().insert(
+                RETRY_AFTER,
+                HeaderValue::from_str(&seconds.to_string())
+                    .expect("a decimal integer is a valid header value"),
+            );
+        }
+        response
     }
+}
+
+/// Rounds a wait up to whole seconds, never below one, as `Retry-After` takes them.
+fn retry_after_seconds(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
 }
 
 /// Returns whether a client-supplied `x-request-id` is safe to keep.

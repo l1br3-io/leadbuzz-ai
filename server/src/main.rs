@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use leadbuzz::config::{Config, LogFormat};
 use leadbuzz::db;
 use leadbuzz::jobs::{Handlers, Worker};
@@ -65,6 +67,8 @@ async fn main() {
 
     let app = router(AppState { config, db: pool });
     let mut server_shutdown = shutdown_rx;
+    // The peer address arrives as `ConnectInfo`, which `ClientIp` reads.
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
     let server_result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = server_shutdown.wait_for(|&stopping| stopping).await;

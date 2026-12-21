@@ -39,7 +39,9 @@ Copy `.env.example` to `.env` and adjust values if needed:
 cp .env.example .env
 ```
 
-At minimum, `.env` must define `LEADBUZZ_DATABASE_URL`. See [Configuration](configuration.md) for every supported key, default, and validation rule. Never commit `.env`.
+`.env` needs every required key, which `.env.example` already holds: `LEADBUZZ_DATABASE_URL` and `LEADBUZZ_PUBLIC_ORIGIN`. In development the public origin is the Vite dev server's, `http://127.0.0.1:5173`: that is the origin the browser is on, and Vite proxies `/api` from there to the Rust server. See [Configuration](configuration.md) for every supported key, default, and validation rule. Never commit `.env`.
+
+Sign-in needs no key in development. Without `LEADBUZZ_GOOGLE_CLIENT_ID`, Google sign-in is off: the sign-in page shows the email form alone. Without `LEADBUZZ_RESEND_API_KEY` and `LEADBUZZ_EMAIL_FROM`, the sign-in mail is not sent but written to the server's log. [Sign-in](sign-in.md) walks through a local sign-in, and through the setup production needs.
 
 ## 4. Install frontend dependencies and run in development
 
@@ -53,7 +55,7 @@ just dev
 `just dev` runs two processes together and stops both on `Ctrl-C`:
 
 - The Rust API server on `http://127.0.0.1:8080` (applies pending migrations automatically on startup).
-- The Vite dev server on `http://127.0.0.1:5173`, proxying `/api` requests to `http://127.0.0.1:8080`.
+- The Vite dev server on `http://127.0.0.1:5173`, proxying `/api` requests to `http://127.0.0.1:8080`. This is `LEADBUZZ_PUBLIC_ORIGIN` in development.
 
 The Vite dev server does not register a service worker; service worker registration runs only in production builds.
 
@@ -74,7 +76,7 @@ Common recipes (every recipe is silent on success and prints captured output on 
 - `just migrate`: applies pending migrations in `server/migrations/` to `LEADBUZZ_DATABASE_URL` (from the environment or `.env`).
 - `just build`: builds the PWA, embeds it into the Rust binary, and outputs `server/target/release/leadbuzz`.
 - `just run`: runs `server/target/release/leadbuzz` with `.env` (serves `/`, `/healthz`, and `/api/*` on `LEADBUZZ_BIND_ADDR`).
-- `just e2e`: builds the release binary, creates a scratch database, starts the binary on a free local port, runs Playwright phone-viewport tests in `web/e2e/`, then stops the binary and drops the scratch database.
+- `just e2e`: builds the release binary, creates a scratch database, starts the binary on a free local port with its output kept in a temporary file, runs Playwright phone-viewport tests in `web/e2e/` (the sign-in spec reads its link from that file, where a server without a Resend key writes the mail), then stops the binary, drops the scratch database, and removes the file.
 
 To refresh sqlx's offline query cache (`server/.sqlx/`) after changing a compile-time checked SQL query:
 
@@ -114,6 +116,7 @@ cd server && DATABASE_URL="postgres:///leadbuzz_dev?host=/var/run/postgresql" ca
 │   │   ├── error.rs       AppError JSON envelope and SQLx error mapping
 │   │   ├── health.rs      GET /healthz and Health TypeScript contract export
 │   │   ├── jobs.rs        Postgres jobs queue, FOR UPDATE SKIP LOCKED, worker loop
+│   │   ├── identity/      sign-in by emailed link and by Google, sessions, sellers, and the Origin check on /api
 │   │   └── web.rs         embedded PWA serving, cache headers, CSP, SPA fallback
 │   └── tests/             API integration tests
 └── web/                   React + TypeScript + Tailwind CSS 4 PWA

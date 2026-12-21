@@ -88,7 +88,11 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn migrate_creates_jobs_table_and_is_idempotent(pool: PgPool) {
         let first = migrate(&pool).await.expect("first migration run");
-        assert_eq!(first, 1, "first migration should apply 0001_jobs.sql");
+        assert_eq!(
+            first,
+            MIGRATOR.iter().count(),
+            "the first run applies every embedded migration"
+        );
 
         let table_exists: bool =
             sqlx::query_scalar("SELECT to_regclass('public.jobs') IS NOT NULL")

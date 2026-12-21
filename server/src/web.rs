@@ -16,8 +16,15 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::AppState;
 use crate::error::{AppError, request_id_middleware};
 
-/// Content Security Policy allowing the app's own scripts, styles, images, manifest, and service worker.
-pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+/// Content Security Policy allowing the app's own scripts, styles, images, manifest, and service worker,
+/// and Google's sign-in button: its script, the iframe it opens, its stylesheet, and the endpoints it calls.
+/// `script-src` is the app's own origin and Google's script, and never an `unsafe-inline`.
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://accounts.google.com/gsi/; frame-src https://accounts.google.com/gsi/; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+/// Keeps the app's documents in a browsing context group of their own, while
+/// letting them open popups they keep talking to. Google's button needs that
+/// where the browser's FedCM is off: without it its popup comes up blank.
+const CROSS_ORIGIN_OPENER_POLICY: &str = "same-origin; same-origin-allow-popups";
 
 const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
 const NO_CACHE: &str = "no-cache";
@@ -133,10 +140,32 @@ fn is_no_cache_file(path: &str) -> bool {
     path == "index.html" || path == ".gitkeep" || path == "sw.js" || path.ends_with(".webmanifest")
 }
 
-/// Builds the full HTTP router serving the API, `/healthz`, and embedded PWA assets.
-pub fn router_with_assets(state: AppState, assets: Arc<dyn Assets>) -> Router {
-    let api = Router::new().fallback(api_not_found);
+/// Whether a response is a document, as its `Content-Type` says. A response
+/// with none is not one yet.
+fn is_document(response: &Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/html")
+        })
+}
 
+/// Builds the full HTTP router serving `api` under `/api`, `/healthz`, and
+/// embedded PWA assets.
+///
+/// `api` is the `/api` router, still waiting for its state; the state given
+/// here serves it too. Nesting strips the `/api` prefix, so the API's routes
+/// and middleware see only the path that follows.
+pub fn router_with_assets(
+    state: AppState,
+    assets: Arc<dyn Assets>,
+    api: Router<AppState>,
+) -> Router {
     let security_stack = ServiceBuilder::new()
         .layer(SetResponseHeaderLayer::if_not_present(
             HeaderName::from_static("x-content-type-options"),
@@ -154,7 +183,17 @@ pub fn router_with_assets(state: AppState, assets: Arc<dyn Assets>) -> Router {
             HeaderName::from_static("content-security-policy"),
             HeaderValue::from_static(CONTENT_SECURITY_POLICY),
         ))
-        .layer(CompressionLayer::new());
+        .layer(CompressionLayer::new())
+        // A document's header, and only a document's: on anything else the
+        // browser ignores it, and a document is the shell or a page the API
+        // sends the browser to. Innermost, under compression, where a response
+        // still has the body a route made.
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("cross-origin-opener-policy"),
+            |response: &Response| {
+                is_document(response).then(|| HeaderValue::from_static(CROSS_ORIGIN_OPENER_POLICY))
+            },
+        ));
 
     Router::new()
         .route("/healthz", axum::routing::get(crate::health::check))
@@ -164,10 +203,6 @@ pub fn router_with_assets(state: AppState, assets: Arc<dyn Assets>) -> Router {
         .with_state(state)
         .layer(security_stack)
         .layer(axum::middleware::from_fn(request_id_middleware))
-}
-
-async fn api_not_found() -> AppError {
-    AppError::NotFound
 }
 
 async fn serve_spa(uri: Uri, Extension(assets): Extension<Arc<dyn Assets>>) -> Response {

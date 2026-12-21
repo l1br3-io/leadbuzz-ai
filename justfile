@@ -202,7 +202,8 @@ e2e:
 
     LEADBUZZ_DATABASE_URL="$scratch_url" \
         LEADBUZZ_BIND_ADDR="$bind_addr" \
-        LEADBUZZ_ENV="production" \
+        LEADBUZZ_PUBLIC_ORIGIN="http://${bind_addr}" \
+        LEADBUZZ_ENV="development" \
         LEADBUZZ_LOG_FORMAT="pretty" \
         ./server/target/release/leadbuzz >"$server_log" 2>&1 &
     server_pid=$!
@@ -227,7 +228,10 @@ e2e:
         exit 1
     fi
 
-    if ! PLAYWRIGHT_BASE_URL="http://${bind_addr}" pnpm --dir web run e2e; then
+    # In development the mailer writes each sign-in mail to the log in place of
+    # sending it, and the sign-in spec reads its link from there, as a seller
+    # would read it from their mail.
+    if ! PLAYWRIGHT_BASE_URL="http://${bind_addr}" E2E_SERVER_LOG="$server_log" pnpm --dir web run e2e; then
         echo "--- release binary log tail ---" >&2
         tail -n 40 "$server_log" >&2 || true
         exit 1

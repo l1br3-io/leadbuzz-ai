@@ -6,10 +6,14 @@ rust-version = "1.94"
 
 [dependencies]
 axum = "0.8"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
+getrandom = "0.4"
+governor = { version = "0.10.4", default-features = false, features = ["std", "dashmap"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "sync", "time"] }
@@ -18,12 +22,24 @@ tower-http = { version = "0.7", features = ["compression-br", "compression-gzip"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v7", "serde"] }
+# Its `rustls` feature: rustls with its default provider (aws-lc-rs) and the
+# operating system's roots. Rustls deprecates its ring provider since 0.23.48.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 rust-embed = "8"
+secrecy = "0.10.3"
 ts-rs = { version = "12.0.1", features = ["chrono-impl", "uuid-impl", "serde-json-impl"] }
+# Only the `aws_lc_rs` backend, the provider the binary already links for TLS,
+# and none of the default features: Google's keys arrive as a JWK set, not as
+# PEM. The crate panics on use unless exactly one backend is compiled in.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }
+# The tests generate the RSA key pair they sign Google credentials with. The
+# binary already links this crate, through `jsonwebtoken` and `reqwest`, and
+# with the features those enable; this turns none on of its own.
+aws-lc-rs = { version = "1", default-features = false }
 
 [lints.clippy]
 unwrap_used = "warn"

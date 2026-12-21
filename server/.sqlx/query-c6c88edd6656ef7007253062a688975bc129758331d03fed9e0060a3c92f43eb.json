@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sign_in_tokens (id, email, next, token_hash, expires_at)\n         VALUES ($1, $2, $3, $4, now() + $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Bytea",
+        "Interval"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c6c88edd6656ef7007253062a688975bc129758331d03fed9e0060a3c92f43eb"
+}
