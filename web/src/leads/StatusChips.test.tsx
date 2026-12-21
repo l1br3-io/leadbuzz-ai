@@ -63,3 +63,33 @@ describe("StatusChips", () => {
     expect(choose.mock.calls).toEqual([["lost"], [null]]);
   });
 });
+
+describe("StatusChips on a card", () => {
+  it("says each status alone, presses the one the lead has, and offers no All", () => {
+    render(<StatusChips status="qualified" onChoose={() => undefined} />);
+
+    for (const chip of ["New", "Contacted", "Qualified", "Won", "Lost"]) {
+      expect(screen.getByRole("button", { name: chip }), chip).toBeTruthy();
+    }
+    expect(screen.getAllByRole("button")).toHaveLength(5);
+    expect(pressed("Qualified")).toBe("true");
+    expect(pressed("New")).toBe("false");
+  });
+
+  it("asks for the status of the chip tapped", () => {
+    const choose = vi.fn();
+    render(<StatusChips status="new" onChoose={choose} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Lost" }));
+
+    expect(choose.mock.calls).toEqual([["lost"]]);
+  });
+
+  it("can be put out of reach while a change is on its way", () => {
+    render(<StatusChips status="new" onChoose={() => undefined} disabled />);
+
+    for (const chip of screen.getAllByRole("button")) {
+      expect((chip as HTMLButtonElement).disabled).toBe(true);
+    }
+  });
+});

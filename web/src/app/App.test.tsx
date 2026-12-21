@@ -33,6 +33,22 @@ const NO_LEADS = {
   counts: { new: 0, contacted: 0, qualified: 0, won: 0, lost: 0 },
 };
 
+/** `ADA_LEAD` as its card answers: the list's lead, with what the person
+ * wrote and what happened to it. */
+const ADA_CARD = {
+  ...ADA_LEAD,
+  message: "Hi, I'm interested in the two-bedroom unit.",
+  updated_at: ADA_LEAD.created_at,
+  timeline: [
+    {
+      kind: "arrived",
+      at: ADA_LEAD.created_at,
+      source: "web_form",
+      campaign: null,
+    },
+  ],
+};
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -286,5 +302,50 @@ describe("a link", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "Settings" }),
     ).toBeTruthy();
+  });
+});
+
+describe("a card", () => {
+  // The card's page, and where the API answers for it.
+  const page = `/leads/${ADA_LEAD.id}`;
+  const card = `/api${page}`;
+
+  it("is a page of its own at the lead's address, in the frame", async () => {
+    const fetchMock = stubApi({
+      "/api/me": () => json(200, SELLER),
+      [card]: () => json(200, ADA_CARD),
+    });
+    window.history.replaceState({}, "", page);
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Ada Lovelace" }),
+    ).toBeTruthy();
+    expect(screen.getByText(ADA_CARD.message)).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Sign out" })).toHaveLength(1);
+    expect(callsTo(fetchMock, "/api/leads")).toBe(0);
+    expect(address()).toBe(page);
+  });
+
+  it("opens from the inbox", async () => {
+    stubApi({
+      "/api/me": () => json(200, SELLER),
+      "/api/leads": () =>
+        json(200, {
+          ...NO_LEADS,
+          leads: [ADA_LEAD],
+          counts: { ...NO_LEADS.counts, new: 1 },
+        }),
+      [card]: () => json(200, ADA_CARD),
+    });
+    window.history.replaceState({}, "", "/");
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole("link", { name: /ada lovelace/i }));
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Ada Lovelace" }),
+    ).toBeTruthy();
+    expect(address()).toBe(page);
   });
 });

@@ -2,6 +2,7 @@ import { createBrowserRouter, Link } from "react-router-dom";
 import { Page } from "../components/Page";
 import { AccountSettings } from "../identity/AccountSettings";
 import { SignInPage } from "../identity/SignInPage";
+import { LeadCardPage } from "../leads/LeadCardPage";
 import { HomeView } from "./Home";
 import { RequireSeller } from "./RequireSeller";
 
@@ -36,6 +37,11 @@ export function createAppRouter() {
       path: "/settings",
       element: <RequireSeller />,
       children: [{ index: true, element: <AccountSettings /> }],
+    },
+    {
+      path: "/leads/:id",
+      element: <RequireSeller />,
+      children: [{ index: true, element: <LeadCardPage /> }],
     },
     {
       path: "*",
