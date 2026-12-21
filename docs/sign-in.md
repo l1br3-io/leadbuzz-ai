@@ -29,17 +29,15 @@ In development, with no Resend key, the mail is written to the server's log inst
    just dev
    ```
 
-2. Note the address printed after `Local:`. `.env.example` sets `LEADBUZZ_PUBLIC_ORIGIN` to `http://127.0.0.1:5173`, and the Vite dev server listens on `localhost`, which resolves to `127.0.0.1` on some machines and to `::1` on others. Where the printed address is `http://localhost:5173`, set the key in `.env` to that and start `just dev` again: the server refuses a state-changing request from any other origin, and builds every link from it.
+2. Open `http://127.0.0.1:5173`, the address `just dev` prints and the one `.env.example` sets `LEADBUZZ_PUBLIC_ORIGIN` to. Tap "Sign in", type an email address such as `ada@example.com`, and tap "Send a sign-in link".
 
-3. Open that address in a browser, tap "Sign in", type an email address such as `ada@example.com`, and tap "Send a sign-in link".
+3. In the terminal running `just dev`, find the line that starts `sign-in mail, written here for development:`. The mail's text follows it, with the link on its own line three lines below. Open the link in the same browser.
 
-4. In the terminal running `just dev`, find the line that starts `sign-in mail, written here for development:`. The mail's text follows it, with the link on its own line three lines below. Open the link in the same browser.
-
-5. Tap "Continue". The home page says "Signed in as" with the address, and `/settings` opens.
+4. Tap "Continue". The home page says "Signed in as" with the address, and `/settings` opens.
 
 `just e2e` runs this flow without a browser to drive: its sign-in spec asks for a link and reads it from the server's log file, which the recipe hands to Playwright (see [Getting started](getting-started.md)).
 
-Google is off unless a client ID is set. To try the button locally, put a client ID in `LEADBUZZ_GOOGLE_CLIENT_ID` in `.env` and give that client the local origin, as the next section says for the live one. Google's page on client IDs says that for local development `http://localhost` and `http://localhost:<port_number>` are the ones to add. The app then has to be opened at `http://localhost:5173`, with `LEADBUZZ_PUBLIC_ORIGIN` set to the same.
+Google is off unless a client ID is set. To try the button locally, put a client ID in `LEADBUZZ_GOOGLE_CLIENT_ID` in `.env` and give that client the local origin, as the next section says for the live one. Google's page on client IDs says that for local development `http://localhost` and `http://localhost:<port_number>` are the ones to add. The app then has to be opened at `http://localhost:5173`, with `LEADBUZZ_PUBLIC_ORIGIN` set to the same; the dev server listens on `127.0.0.1`, which a browser reaches through `localhost` as well.
 
 ## Set up for production
 

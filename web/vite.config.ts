@@ -22,6 +22,10 @@ export default defineConfig({
     }),
   ],
   server: {
+    // The address `.env.example`, README, and the docs name as the public
+    // origin. Left at Vite's default, `localhost`, the server would listen on
+    // whichever loopback address the machine resolves that name to first.
+    host: "127.0.0.1",
     port: 5173,
     proxy: {
       "/api": "http://127.0.0.1:8080",
