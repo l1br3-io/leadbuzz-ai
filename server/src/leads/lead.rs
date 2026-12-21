@@ -1,4 +1,5 @@
-//! A lead as the API shows it: the pages of the inbox, and a lead's card.
+//! A lead as the API shows it: the pages of the inbox, a lead's card, and the
+//! change of its status.
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
@@ -367,7 +368,8 @@ pub struct StatusChange {
 
 /// Handles `PATCH /api/leads/{id}`: the signed-in seller's lead takes a new
 /// status. It answers 204 whether the status was new to the lead or the one it
-/// had, since either way the lead has it now.
+/// had, since either way the lead has it now. An id that is not one of the
+/// seller's leads answers 404, as on the card.
 pub(super) async fn change_status(
     State(state): State<AppState>,
     CurrentSeller(seller): CurrentSeller,
