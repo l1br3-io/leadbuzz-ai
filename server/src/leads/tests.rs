@@ -1,5 +1,7 @@
 //! `leads`'s own tests: the phone number, and the intake on a database.
 
+use std::time::Duration;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
@@ -13,11 +15,11 @@ use uuid::Uuid;
 
 use super::intake::{ARRIVED, InboundLead, Ingested, InvalidLead, LeadsError, Source, ingest};
 use super::lead::{
-    Lead, LeadCard, LeadCounts, LeadItem, LeadPage, Search, Status, decode_cursor, encode_cursor,
-    get_lead,
+    Lead, LeadCard, LeadCounts, LeadItem, LeadPage, Search, Status, StatusChange, decode_cursor,
+    encode_cursor, get_lead,
 };
 use super::phone::{is_e164, normalize_phone};
-use super::timeline::{Author, TimelineItem};
+use super::timeline::{Author, Setting, StatusError, TimelineItem, set_status};
 
 // The intake, on a database. Each test has its own database.
 
@@ -568,6 +570,84 @@ async fn a_lead_is_read_through_its_own_seller(pool: PgPool) {
     );
 }
 
+// The status change.
+
+/// `set_status` of `to` for a lead of `seller`'s, on a transaction that
+/// commits.
+async fn the_status_becomes(pool: &PgPool, seller: Uuid, lead: Uuid, to: Status) {
+    let mut tx = pool.begin().await.expect("a transaction");
+    set_status(&mut tx, seller, lead, to)
+        .await
+        .expect("the status is set");
+    tx.commit().await.expect("the transaction commits");
+}
+
+/// Waits until a transaction is waiting on another's lock: the update a
+/// held transaction blocks. Gives up after ten seconds.
+async fn until_one_waits(pool: &PgPool) {
+    for _ in 0..1_000 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("locks are counted");
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no transaction came to wait on a lock");
+}
+
+#[sqlx::test]
+async fn two_closed_cards_of_one_person_reopened_at_once_leave_one_open(pool: PgPool) {
+    let ada = a_seller(&pool, "ada@example.com").await;
+    let first = a_card(&pool, a_lead(ada.id)).await;
+    the_status_becomes(&pool, ada.id, first, Status::Lost).await;
+    // The same person wrote again once their card was closed: a new
+    // submission, and so a new card.
+    let mut again = a_lead(ada.id);
+    again.external_id = Some("submission-2".to_owned());
+    let second = a_card(&pool, again).await;
+    the_status_becomes(&pool, ada.id, second, Status::Lost).await;
+
+    // One reopening is written and held uncommitted, and the other's update
+    // has to wait on it.
+    let mut held = pool.begin().await.expect("a transaction");
+    assert!(matches!(
+        set_status(&mut held, ada.id, second, Status::New).await,
+        Ok(Some(Setting::Changed))
+    ));
+    let mut waiting = pool.begin().await.expect("a transaction");
+    let behind =
+        tokio::spawn(async move { set_status(&mut waiting, ada.id, first, Status::New).await });
+    until_one_waits(&pool).await;
+    held.commit().await.expect("the held change commits");
+
+    let behind = behind.await.expect("the waiting change finishes");
+    assert!(
+        matches!(behind, Err(StatusError::CardOpen)),
+        "the one that waited is refused, not broken: {behind:?}"
+    );
+    assert_eq!(
+        rows(
+            &pool,
+            "SELECT count(*) FROM leads
+             WHERE seller_id = $1 AND status IN ('new', 'contacted', 'qualified')",
+            ada.id
+        )
+        .await,
+        1,
+        "one open card"
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM lead_status_events").await,
+        3,
+        "two closings and one reopening"
+    );
+}
+
 // The list's cursor and search.
 
 #[test]
@@ -747,6 +827,7 @@ fn exported_types() -> Vec<Exported> {
         ("TimelineItem", TimelineItem::export),
         ("Lead", Lead::export),
         ("LeadCard", LeadCard::export),
+        ("StatusChange", StatusChange::export),
     ]
 }
 

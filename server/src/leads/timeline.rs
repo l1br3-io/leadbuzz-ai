@@ -4,11 +4,13 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::{PgConnection, Postgres};
+use thiserror::Error;
 use ts_rs::TS;
 use uuid::Uuid;
 
 use super::intake::Source;
 use super::lead::{Lead, Status};
+use crate::AppError;
 
 /// Who wrote a note: the seller, or the app, recording what a person sent
 /// again.
@@ -141,6 +143,102 @@ pub(super) async fn of(
     });
     timeline.extend(entries);
     Ok(timeline)
+}
+
+/// The refusal of a change that would give one person two open cards.
+pub const CARD_OPEN: &str = "this person already has an open card";
+
+/// What setting a lead's status did.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Setting {
+    /// The lead had another status: it has this one now, and one event
+    /// records the change.
+    Changed,
+    /// The lead had the status already. Nothing was written.
+    Unchanged,
+}
+
+/// Why a status could not be set.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum StatusError {
+    /// The lead is closed, and its person has an open card: opening this one
+    /// too is what the database's one-open-card index refuses.
+    #[error("{CARD_OPEN}")]
+    CardOpen,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+impl From<StatusError> for AppError {
+    fn from(error: StatusError) -> Self {
+        match error {
+            StatusError::CardOpen => Self::Validation(CARD_OPEN.to_owned()),
+            StatusError::Database(error) => Self::from(error),
+        }
+    }
+}
+
+/// Sets the status of the seller's lead, the one way a status changes. A
+/// status the lead already has writes nothing. Any other is the lead's update
+/// and one status event, on the caller's transaction, which the caller
+/// commits. `None` when the seller has no such lead.
+pub async fn set_status(
+    tx: &mut PgConnection,
+    seller_id: Uuid,
+    lead_id: Uuid,
+    to: Status,
+) -> Result<Option<Setting>, StatusError> {
+    // Locked, so two changes of one lead read each other's writes.
+    let from = sqlx::query_scalar!(
+        r#"SELECT status as "status: Status" FROM leads
+           WHERE seller_id = $1 AND id = $2
+           FOR UPDATE"#,
+        seller_id,
+        lead_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(from) = from else {
+        return Ok(None);
+    };
+    if from == to {
+        return Ok(Some(Setting::Unchanged));
+    }
+
+    let written = sqlx::query!(
+        "UPDATE leads SET status = $2, updated_at = now() WHERE id = $1",
+        lead_id,
+        to.as_str(),
+    )
+    .execute(&mut *tx)
+    .await;
+    // The one index this update can collide with is the one that keeps a
+    // person to a single open card. After a failed statement the transaction
+    // is over: the caller lets it roll back.
+    if let Err(error) = written {
+        return Err(
+            match error
+                .as_database_error()
+                .is_some_and(|e| e.is_unique_violation())
+            {
+                true => StatusError::CardOpen,
+                false => StatusError::Database(error),
+            },
+        );
+    }
+    sqlx::query!(
+        "INSERT INTO lead_status_events (id, lead_id, from_status, to_status)
+         VALUES ($1, $2, $3, $4)",
+        Uuid::now_v7(),
+        lead_id,
+        from.as_str(),
+        to.as_str(),
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(Some(Setting::Changed))
 }
 
 /// Adds a note to a lead on the caller's transaction, and returns its id. The

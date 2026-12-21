@@ -1,8 +1,9 @@
 //! A lead as the API shows it: the pages of the inbox, and a lead's card.
 
 use axum::Json;
-use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -12,7 +13,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use super::intake::Source;
-use super::timeline::{self, TimelineItem};
+use super::timeline::{self, Setting, TimelineItem};
 use crate::AppError;
 use crate::AppState;
 use crate::identity::auth::CurrentSeller;
@@ -28,7 +29,7 @@ const BAD_CURSOR: &str = "the cursor is not one the app issued";
 
 /// Where a lead is in the seller's follow-up. Five, and a change from any one
 /// to any other is the seller's to make.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export_to = "Status.ts")]
 pub enum Status {
@@ -355,4 +356,32 @@ pub(super) async fn card(
     let timeline = timeline::of(&mut conn, &lead).await?;
 
     Ok(Json(LeadCard { lead, timeline }))
+}
+
+/// What `PATCH /api/leads/{id}` is sent: the status to change to.
+#[derive(Debug, Deserialize, TS)]
+#[ts(export_to = "StatusChange.ts")]
+pub struct StatusChange {
+    pub status: Status,
+}
+
+/// Handles `PATCH /api/leads/{id}`: the signed-in seller's lead takes a new
+/// status. It answers 204 whether the status was new to the lead or the one it
+/// had, since either way the lead has it now.
+pub(super) async fn change_status(
+    State(state): State<AppState>,
+    CurrentSeller(seller): CurrentSeller,
+    id: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<StatusChange>, JsonRejection>,
+) -> Result<StatusCode, AppError> {
+    // The body is one field, and it fails to parse when it is not one of the five.
+    let Json(change) = payload.map_err(|_| AppError::Validation(BAD_STATUS.to_owned()))?;
+    let Path(lead_id) = id.map_err(|_| AppError::NotFound)?;
+    let mut tx = state.db.begin().await?;
+    match timeline::set_status(&mut tx, seller.id, lead_id, change.status).await? {
+        Some(Setting::Changed) => tx.commit().await?,
+        Some(Setting::Unchanged) => {}
+        None => return Err(AppError::NotFound),
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

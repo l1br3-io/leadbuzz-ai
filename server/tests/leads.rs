@@ -1,5 +1,5 @@
 //! API tests of the leads: the inbox as a list, its filter, its search, and
-//! its pages.
+//! its pages; a lead's card; and the status change.
 
 mod common;
 
@@ -8,12 +8,12 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use common::{signed_in, state};
+use common::{OWN_ORIGIN, signed_in, state};
 use leadbuzz::leads::intake::{InboundLead, Ingested, Source, ingest};
-use leadbuzz::leads::timeline::{Author, add_note};
+use leadbuzz::leads::timeline::{Author, CARD_OPEN, add_note};
 use leadbuzz::router;
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -610,6 +610,236 @@ async fn another_seller_s_lead_answers_404_on_the_card(pool: PgPool) {
 #[sqlx::test]
 async fn the_card_answers_401_without_a_session(pool: PgPool) {
     let response = the_card(&pool, "", &Uuid::now_v7().to_string()).await;
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+// The status change.
+
+/// `PATCH /api/leads/{id}` with `body`, as the browser sends it.
+fn set_status(cookie: Option<&str>, id: &str, body: &str) -> Request<Body> {
+    let mut request = Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/leads/{id}"))
+        .header(header::ORIGIN, OWN_ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    request
+        .body(Body::from(body.to_owned()))
+        .expect("build request")
+}
+
+/// What `PATCH /api/leads/{id}` with `body` answers.
+async fn the_status_change(pool: &PgPool, cookie: Option<&str>, id: &str, body: &str) -> Response {
+    router(state(pool, "development"))
+        .oneshot(set_status(cookie, id, body))
+        .await
+        .expect("the app responds")
+}
+
+/// The lead's status, read from the database.
+async fn status_of(pool: &PgPool, lead: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM leads WHERE id = $1")
+        .bind(lead)
+        .fetch_one(pool)
+        .await
+        .expect("the status is read")
+}
+
+/// The lead's status events, oldest first, each as `from>to`.
+async fn the_changes(pool: &PgPool, lead: Uuid) -> Vec<String> {
+    let events = sqlx::query(
+        "SELECT from_status, to_status FROM lead_status_events
+         WHERE lead_id = $1
+         ORDER BY changed_at, id",
+    )
+    .bind(lead)
+    .fetch_all(pool)
+    .await
+    .expect("the events are read");
+    events
+        .iter()
+        .map(|event| {
+            let from: Option<String> = event.get("from_status");
+            let to: String = event.get("to_status");
+            format!("{}>{to}", from.unwrap_or_else(|| "nothing".to_owned()))
+        })
+        .collect()
+}
+
+/// Whether the lead's `updated_at` has moved past its `created_at`. The two
+/// start equal: a lead is made in one transaction, and one `now()`.
+async fn the_card_was_touched(pool: &PgPool, lead: Uuid) -> bool {
+    sqlx::query_scalar("SELECT updated_at > created_at FROM leads WHERE id = $1")
+        .bind(lead)
+        .fetch_one(pool)
+        .await
+        .expect("the answer is read")
+}
+
+/// The body that asks for `status`.
+fn asking_for(status: &str) -> String {
+    format!(r#"{{"status":"{status}"}}"#)
+}
+
+#[sqlx::test]
+async fn a_change_writes_one_event_with_its_from_and_to_and_answers_204(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let lead = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+
+    let response = the_status_change(
+        &pool,
+        Some(&cookie),
+        &lead.to_string(),
+        &asking_for("contacted"),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(status_of(&pool, lead).await, "contacted");
+    assert_eq!(the_changes(&pool, lead).await, ["new>contacted"]);
+    assert!(
+        the_card_was_touched(&pool, lead).await,
+        "the card changed, and its `updated_at` says so"
+    );
+    let response = the_card(&pool, &cookie, &lead.to_string()).await;
+    let card = read_json(response).await;
+    assert_eq!(card["status"], "contacted");
+    let at = card["timeline"][1]["at"].clone();
+    assert_eq!(
+        card["timeline"][1],
+        json!({ "kind": "status", "at": at, "from": "new", "to": "contacted" })
+    );
+}
+
+#[sqlx::test]
+async fn the_status_the_lead_already_has_writes_nothing_and_answers_204(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let lead = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+
+    for status in ["new", "contacted", "qualified", "won", "lost"] {
+        the_status_is(&pool, lead, status).await;
+        let response =
+            the_status_change(&pool, Some(&cookie), &lead.to_string(), &asking_for(status)).await;
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{status}");
+        assert_eq!(status_of(&pool, lead).await, status);
+        assert_eq!(
+            the_changes(&pool, lead).await,
+            Vec::<String>::new(),
+            "{status}"
+        );
+        assert!(
+            !the_card_was_touched(&pool, lead).await,
+            "{status}: nothing was written"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn every_one_of_the_twenty_changes_is_accepted(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let lead = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+    let mut expected = Vec::new();
+
+    for from in ["new", "contacted", "qualified", "won", "lost"] {
+        for to in ["new", "contacted", "qualified", "won", "lost"] {
+            if from == to {
+                continue;
+            }
+            the_status_is(&pool, lead, from).await;
+            let response =
+                the_status_change(&pool, Some(&cookie), &lead.to_string(), &asking_for(to)).await;
+
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{from} to {to}");
+            assert_eq!(status_of(&pool, lead).await, to, "{from} to {to}");
+            expected.push(format!("{from}>{to}"));
+            assert_eq!(
+                the_changes(&pool, lead).await,
+                expected,
+                "{from} to {to}: one event more, and only one"
+            );
+        }
+    }
+    assert_eq!(expected.len(), 20);
+}
+
+#[sqlx::test]
+async fn an_unknown_status_on_the_change_answers_422(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let lead = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+
+    for body in [
+        r#"{"status":"pending"}"#,
+        r#"{"status":"NEW"}"#,
+        r#"{}"#,
+        r#"{"status":3}"#,
+        r#"not json"#,
+    ] {
+        let response = the_status_change(&pool, Some(&cookie), &lead.to_string(), body).await;
+
+        expect_422(response, BAD_STATUS, body).await;
+    }
+    assert_eq!(status_of(&pool, lead).await, "new");
+    assert_eq!(the_changes(&pool, lead).await, Vec::<String>::new());
+}
+
+#[sqlx::test]
+async fn another_seller_s_lead_answers_404_on_the_status_change(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let (_, bob) = signed_in(&pool, "bob@example.com").await;
+    let bobs = a_lead(&pool, bob.id, "Edsger Dijkstra", "+31201234567").await;
+    a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+
+    for id in [
+        bobs.to_string(),
+        Uuid::now_v7().to_string(),
+        "not-a-lead".to_owned(),
+    ] {
+        let response = the_status_change(&pool, Some(&cookie), &id, &asking_for("won")).await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{id}");
+        let body = read_json(response).await;
+        assert_eq!(body["error"]["code"], "not_found", "{id}");
+    }
+    assert_eq!(
+        status_of(&pool, bobs).await,
+        "new",
+        "another seller's lead is left alone"
+    );
+    assert_eq!(the_changes(&pool, bobs).await, Vec::<String>::new());
+}
+
+#[sqlx::test]
+async fn a_closed_card_is_not_reopened_while_its_person_has_an_open_card(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let first = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+    the_status_change(
+        &pool,
+        Some(&cookie),
+        &first.to_string(),
+        &asking_for("lost"),
+    )
+    .await;
+    // The same person wrote again once their card was closed: a new card.
+    let second = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+    assert_ne!(first, second);
+
+    let response =
+        the_status_change(&pool, Some(&cookie), &first.to_string(), &asking_for("new")).await;
+
+    expect_422(response, CARD_OPEN, "the old card stays closed").await;
+    assert_eq!(status_of(&pool, first).await, "lost");
+    assert_eq!(the_changes(&pool, first).await, ["new>lost"]);
+    assert_eq!(status_of(&pool, second).await, "new");
+}
+
+#[sqlx::test]
+async fn the_status_change_answers_401_without_a_session(pool: PgPool) {
+    let response =
+        the_status_change(&pool, None, &Uuid::now_v7().to_string(), &asking_for("won")).await;
 
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
