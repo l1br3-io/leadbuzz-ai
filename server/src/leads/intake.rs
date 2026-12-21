@@ -2,9 +2,11 @@
 //! made.
 
 use chrono::Utc;
+use serde::Serialize;
 use serde_json::json;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres};
 use thiserror::Error;
+use ts_rs::TS;
 use uuid::Uuid;
 
 use super::{phone::is_e164, timeline};
@@ -25,7 +27,9 @@ pub const EXTERNAL_ID_MAX_CHARS: usize = 200;
 
 /// Where a lead came from. A closed set: a new source is a change to this
 /// module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export_to = "Source.ts")]
 pub enum Source {
     WebForm,
     MetaLeadAd,
@@ -38,6 +42,30 @@ impl Source {
             Self::WebForm => "web_form",
             Self::MetaLeadAd => "meta_lead_ad",
         }
+    }
+
+    /// The source of `name`, if it is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "web_form" => Some(Self::WebForm),
+            "meta_lead_ad" => Some(Self::MetaLeadAd),
+            _ => None,
+        }
+    }
+}
+
+// A source is stored as its name.
+impl sqlx::Type<Postgres> for Source {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        <&str as sqlx::Type<Postgres>>::type_info()
+    }
+}
+
+impl<'r> sqlx::Decode<'r, Postgres> for Source {
+    fn decode(value: sqlx::postgres::PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        let name = <&str as sqlx::Decode<'r, Postgres>>::decode(value)?;
+        Self::from_name(name)
+            .ok_or_else(|| format!("a source the app does not know: {name}").into())
     }
 }
 

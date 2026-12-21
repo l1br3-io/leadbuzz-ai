@@ -1,11 +1,18 @@
 //! `leads`'s own tests: the phone number, and the intake on a database.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use ts_rs::{Config, TS};
+
+use crate::health::types_export_dir;
 use crate::identity::{Seller, seller};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::intake::{ARRIVED, InboundLead, Ingested, InvalidLead, LeadsError, Source, ingest};
+use super::lead::{LeadCounts, LeadItem, LeadPage, Search, Status, decode_cursor, encode_cursor};
 use super::phone::{is_e164, normalize_phone};
 
 // The intake, on a database. Each test has its own database.
@@ -533,6 +540,94 @@ async fn deleting_a_seller_removes_its_leads_its_events_and_its_notes(pool: PgPo
     assert_eq!(count(&pool, "SELECT count(*) FROM lead_notes").await, 0);
 }
 
+// The list's cursor and search.
+
+#[test]
+fn a_cursor_carries_the_last_row_s_position_and_gives_it_back() {
+    let at = "2026-12-21T04:41:07.553791Z"
+        .parse::<DateTime<Utc>>()
+        .expect("a time");
+    let id = Uuid::now_v7();
+
+    let cursor = encode_cursor(at, id);
+
+    assert_eq!(decode_cursor(&cursor), Some((at, id)));
+}
+
+#[test]
+fn a_cursor_has_no_character_a_query_string_gives_a_meaning_to() {
+    for at in [
+        "1970-01-01T00:00:00Z",
+        "2026-12-21T04:41:07.553791Z",
+        "9999-12-31T23:59:59.999999Z",
+    ] {
+        let at = at.parse::<DateTime<Utc>>().expect("a time");
+        let cursor = encode_cursor(at, Uuid::now_v7());
+
+        assert!(
+            cursor
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')),
+            "{cursor}"
+        );
+    }
+}
+
+#[test]
+fn a_position_the_app_did_not_issue_decodes_to_nothing() {
+    assert_eq!(decode_cursor(""), None);
+    assert_eq!(decode_cursor("abc"), None);
+    assert_eq!(
+        decode_cursor(&URL_SAFE_NO_PAD.encode("not a position")),
+        None
+    );
+    assert_eq!(
+        decode_cursor(&URL_SAFE_NO_PAD.encode("2026-12-21T04:41:07.553791Z|not-a-uuid")),
+        None
+    );
+}
+
+#[test]
+fn a_search_is_a_pattern_for_the_name_and_its_digits_for_the_phone() {
+    let search = Search::new("+65 9123");
+
+    assert_eq!(search.pattern, "%+65 9123%");
+    assert_eq!(search.digits.as_deref(), Some("%659123%"));
+}
+
+#[test]
+fn a_search_with_no_digit_has_no_phone_pattern() {
+    // An empty pattern would match every phone.
+    assert_eq!(Search::new("gra").digits, None);
+}
+
+#[test]
+fn a_percent_or_an_underscore_in_a_search_matches_only_itself() {
+    assert_eq!(Search::new("100%").pattern, r"%100\%%");
+    assert_eq!(Search::new("under_score").pattern, r"%under\_score%");
+    assert_eq!(Search::new(r"a\b").pattern, r"%a\\b%");
+}
+
+#[test]
+fn a_status_and_a_source_are_named_the_same_way_by_the_database_and_the_api() {
+    for status in [
+        Status::New,
+        Status::Contacted,
+        Status::Qualified,
+        Status::Won,
+        Status::Lost,
+    ] {
+        assert_eq!(json!(status), status.as_str());
+        assert_eq!(Status::from_name(status.as_str()), Some(status));
+    }
+    for source in [Source::WebForm, Source::MetaLeadAd] {
+        assert_eq!(json!(source), source.as_str());
+        assert_eq!(Source::from_name(source.as_str()), Some(source));
+    }
+    assert_eq!(Status::from_name("pending"), None);
+    assert_eq!(Source::from_name("carrier_pigeon"), None);
+}
+
 // The phone number.
 
 #[test]
@@ -593,4 +688,68 @@ fn only_the_digits_zero_to_nine_count_as_digits() {
 #[test]
 fn a_number_already_e164_is_left_as_it_is() {
     assert_eq!(normalize_phone("+6591234567"), "+6591234567");
+}
+
+// ---- The TypeScript bindings ----
+
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A type the module exports for the client: its file, and how it is written.
+type Exported = (&'static str, fn(&Config) -> Result<(), ts_rs::ExportError>);
+
+fn exported_types() -> Vec<Exported> {
+    vec![
+        ("Status", Status::export),
+        ("Source", Source::export),
+        ("LeadItem", LeadItem::export),
+        ("LeadCounts", LeadCounts::export),
+        ("LeadPage", LeadPage::export),
+    ]
+}
+
+#[test]
+fn typescript_bindings_match_the_rust_types() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir(std::env::temp_dir().join(format!("leadbuzz-ts-leads-{}", Uuid::now_v7())));
+    std::fs::create_dir_all(&tmp.0)?;
+    let config = Config::new().with_out_dir(&tmp.0);
+
+    for (name, export) in exported_types() {
+        export(&config)?;
+
+        let committed_path = types_export_dir().join(format!("{name}.ts"));
+        let committed = std::fs::read_to_string(&committed_path).unwrap_or_else(|err| {
+            panic!(
+                "missing generated binding {}; run `just types` ({err})",
+                committed_path.display()
+            )
+        });
+        let generated = std::fs::read_to_string(tmp.0.join(format!("{name}.ts")))?;
+
+        assert_eq!(
+            committed,
+            generated,
+            "{} is out of date with {name} under server/src/leads; run `just types`",
+            committed_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "run via `just types`"]
+fn export_typescript_bindings() -> Result<(), Box<dyn std::error::Error>> {
+    let out_dir = types_export_dir();
+    std::fs::create_dir_all(&out_dir)?;
+    let config = Config::new().with_out_dir(&out_dir);
+
+    for (_, export) in exported_types() {
+        export(&config)?;
+    }
+    Ok(())
 }

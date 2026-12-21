@@ -27,7 +27,9 @@ pub struct AppState {
 /// the PWA.
 pub fn router(state: AppState) -> Router {
     let services = identity::Services::new(&state.config);
-    let modules = Router::new().merge(identity::routes(services));
+    let modules = Router::new()
+        .merge(identity::routes(services))
+        .merge(leads::routes());
     let api = api_router(&state, modules);
     web::router_with_assets(state, Arc::new(web::EmbeddedAssets::new()), api)
 }

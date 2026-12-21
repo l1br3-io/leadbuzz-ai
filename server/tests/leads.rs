@@ -1,0 +1,388 @@
+//! API tests of the leads: the inbox as a list, its filter, its search, and
+//! its pages.
+
+mod common;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use axum::response::Response;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use common::{signed_in, state};
+use leadbuzz::leads::intake::{InboundLead, Ingested, Source, ingest};
+use leadbuzz::router;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const BAD_STATUS: &str = "status is one of new, contacted, qualified, won, lost";
+const BAD_LIMIT: &str = "limit is a whole number from 1 to 100";
+const BAD_CURSOR: &str = "the cursor is not one the app issued";
+
+/// The counts of a seller with no leads.
+fn no_counts() -> Value {
+    json!({
+        "new": 0,
+        "contacted": 0,
+        "qualified": 0,
+        "won": 0,
+        "lost": 0,
+    })
+}
+
+/// A lead of `seller`'s, made the one way there is, from the web form.
+async fn a_lead(pool: &PgPool, seller: Uuid, name: &str, phone: &str) -> Uuid {
+    let mut tx = pool.begin().await.expect("a transaction");
+    let ingested = ingest(
+        &mut tx,
+        InboundLead {
+            seller_id: seller,
+            name: name.to_owned(),
+            phone: phone.to_owned(),
+            message: "Is it still available?".to_owned(),
+            source: Source::WebForm,
+            campaign: None,
+            external_id: None,
+        },
+    )
+    .await
+    .expect("the lead is ingested");
+    tx.commit().await.expect("the transaction commits");
+
+    match ingested {
+        Ingested::Created { lead_id } => lead_id,
+        other => panic!("a new lead is created, not {other:?}"),
+    }
+}
+
+/// The lead's arrival, moved back by `minutes` so that a test fixes the order.
+async fn arrived_minutes_ago(pool: &PgPool, lead: Uuid, minutes: i32) {
+    sqlx::query(
+        "UPDATE leads SET created_at = now() - ($1::int * interval '1 minute') WHERE id = $2",
+    )
+    .bind(minutes)
+    .bind(lead)
+    .execute(pool)
+    .await
+    .expect("the arrival is moved back");
+}
+
+/// A lead that arrived `minutes` ago.
+async fn a_lead_minutes_ago(
+    pool: &PgPool,
+    seller: Uuid,
+    name: &str,
+    phone: &str,
+    minutes: i32,
+) -> Uuid {
+    let lead = a_lead(pool, seller, name, phone).await;
+    arrived_minutes_ago(pool, lead, minutes).await;
+    lead
+}
+
+/// The lead's status, set straight in the database.
+async fn the_status_is(pool: &PgPool, lead: Uuid, status: &'static str) {
+    sqlx::query("UPDATE leads SET status = $1 WHERE id = $2")
+        .bind(status)
+        .bind(lead)
+        .execute(pool)
+        .await
+        .expect("the status is set");
+}
+
+/// `GET /api/leads{query}` with the session's cookie.
+fn list(cookie: &str, query: &str) -> Request<Body> {
+    Request::builder()
+        .uri(format!("/api/leads{query}"))
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .expect("build request")
+}
+
+async fn read_json(response: Response) -> Value {
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    serde_json::from_slice(&bytes).expect("a json body")
+}
+
+/// The page `query` asks for, as `cookie`'s seller: its status is 200.
+async fn the_page(pool: &PgPool, cookie: &str, query: &str) -> Value {
+    let response = router(state(pool, "development"))
+        .oneshot(list(cookie, query))
+        .await
+        .expect("the app responds");
+    assert_eq!(response.status(), StatusCode::OK, "{query}");
+    read_json(response).await
+}
+
+/// The ids of the leads a page lists, in its order.
+fn listed(page: &Value) -> Vec<String> {
+    page["leads"]
+        .as_array()
+        .expect("a list of leads")
+        .iter()
+        .map(|lead| lead["id"].as_str().expect("an id").to_owned())
+        .collect()
+}
+
+async fn expect_422(response: Response, message: &str, context: &str) {
+    assert_eq!(
+        response.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{context}"
+    );
+    let body = read_json(response).await;
+    assert_eq!(body["error"]["code"], "validation_error", "{context}");
+    assert_eq!(body["error"]["message"], message, "{context}");
+}
+
+// The list.
+
+#[sqlx::test]
+async fn a_page_lists_the_callers_leads_newest_first(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let (bob_cookie, bob) = signed_in(&pool, "bob@example.com").await;
+    let grace = a_lead_minutes_ago(&pool, ada.id, "Grace Hopper", "+6591234567", 2).await;
+    let alan = a_lead_minutes_ago(&pool, ada.id, "Alan Turing", "+447700900123", 1).await;
+    let margaret = a_lead(&pool, ada.id, "Margaret Hamilton", "+16505550123").await;
+    let edsger = a_lead(&pool, bob.id, "Edsger Dijkstra", "+31201234567").await;
+
+    let page = the_page(&pool, &cookie, "").await;
+
+    assert_eq!(
+        listed(&page),
+        [margaret.to_string(), alan.to_string(), grace.to_string()],
+        "the caller's leads, newest first"
+    );
+    let first = &page["leads"][0];
+    assert_eq!(
+        first,
+        &json!({
+            "id": margaret.to_string(),
+            "name": "Margaret Hamilton",
+            "phone": "+16505550123",
+            "source": "web_form",
+            "campaign": null,
+            "status": "new",
+            "created_at": first["created_at"],
+        })
+    );
+    assert!(first["created_at"].is_string(), "{first}");
+    assert_eq!(
+        page["next_cursor"],
+        Value::Null,
+        "the page holds every lead"
+    );
+
+    let bobs = the_page(&pool, &bob_cookie, "").await;
+    assert_eq!(
+        listed(&bobs),
+        [edsger.to_string()],
+        "another seller's leads stay theirs"
+    );
+}
+
+#[sqlx::test]
+async fn a_seller_with_no_leads_gets_an_empty_page(pool: PgPool) {
+    let (cookie, _) = signed_in(&pool, "ada@example.com").await;
+
+    let page = the_page(&pool, &cookie, "").await;
+
+    assert_eq!(
+        page,
+        json!({ "leads": [], "next_cursor": null, "counts": no_counts() })
+    );
+}
+
+#[sqlx::test]
+async fn an_unknown_status_answers_422(pool: PgPool) {
+    let (cookie, _) = signed_in(&pool, "ada@example.com").await;
+
+    for query in ["?status=pending", "?status=New", "?status="] {
+        let response = router(state(&pool, "development"))
+            .oneshot(list(&cookie, query))
+            .await
+            .expect("the app responds");
+        expect_422(response, BAD_STATUS, query).await;
+    }
+}
+
+#[sqlx::test]
+async fn a_limit_outside_one_to_one_hundred_answers_422(pool: PgPool) {
+    let (cookie, _) = signed_in(&pool, "ada@example.com").await;
+
+    for query in [
+        "?limit=101",
+        "?limit=0",
+        "?limit=-1",
+        "?limit=abc",
+        "?limit=1.5",
+    ] {
+        let response = router(state(&pool, "development"))
+            .oneshot(list(&cookie, query))
+            .await
+            .expect("the app responds");
+        expect_422(response, BAD_LIMIT, query).await;
+    }
+
+    let page = the_page(&pool, &cookie, "?limit=100").await;
+    assert_eq!(page["leads"], json!([]), "one hundred is within the limit");
+}
+
+#[sqlx::test]
+async fn status_filters_the_leads_and_never_the_counts(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let (_, bob) = signed_in(&pool, "bob@example.com").await;
+    let grace = a_lead_minutes_ago(&pool, ada.id, "Grace Hopper", "+6591234567", 4).await;
+    let alan = a_lead_minutes_ago(&pool, ada.id, "Alan Turing", "+447700900123", 3).await;
+    let margaret = a_lead_minutes_ago(&pool, ada.id, "Margaret Hamilton", "+16505550123", 2).await;
+    let edsger = a_lead_minutes_ago(&pool, ada.id, "Edsger Dijkstra", "+31201234567", 1).await;
+    let donald = a_lead(&pool, ada.id, "Donald Knuth", "+14155550134").await;
+    the_status_is(&pool, edsger, "won").await;
+    the_status_is(&pool, donald, "contacted").await;
+    a_lead(&pool, bob.id, "Barbara Liskov", "+12125550188").await;
+
+    let counts = json!({
+        "new": 3,
+        "contacted": 1,
+        "qualified": 0,
+        "won": 1,
+        "lost": 0,
+    });
+    for (query, expected) in [
+        ("", vec![donald, edsger, margaret, alan, grace]),
+        ("?status=new", vec![margaret, alan, grace]),
+        ("?status=contacted", vec![donald]),
+        ("?status=won", vec![edsger]),
+        ("?status=qualified", vec![]),
+        ("?status=lost", vec![]),
+    ] {
+        let page = the_page(&pool, &cookie, query).await;
+        let expected: Vec<String> = expected.into_iter().map(|id| id.to_string()).collect();
+        assert_eq!(listed(&page), expected, "{query}");
+        assert_eq!(
+            page["counts"], counts,
+            "{query}: the counts are never filtered"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn search_finds_a_lead_by_part_of_its_name_in_any_case(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let grace = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+    let alan = a_lead(&pool, ada.id, "Alan Turing", "+447700900123").await;
+    let margaret = a_lead(&pool, ada.id, "Margaret Hamilton", "+16505550123").await;
+
+    for (q, expected) in [
+        ("hop", vec![grace]),
+        ("HOP", vec![grace]),
+        ("an+tu", vec![alan]),
+        ("ham", vec![margaret]),
+        ("nobody", vec![]),
+    ] {
+        let page = the_page(&pool, &cookie, &format!("?q={q}")).await;
+        let expected: Vec<String> = expected.into_iter().map(|id| id.to_string()).collect();
+        assert_eq!(listed(&page), expected, "q={q}");
+    }
+}
+
+#[sqlx::test]
+async fn search_finds_a_lead_by_its_phone_digits_however_they_are_typed(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let grace = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+    a_lead(&pool, ada.id, "Alan Turing", "+447700900123").await;
+    a_lead(&pool, ada.id, "Margaret Hamilton", "+16505550123").await;
+
+    // A space in a query is sent as `+`, the form encoding's way.
+    for (q, expected) in [
+        ("?q=+65+9123", vec![grace]),
+        ("?q=91234567", vec![grace]),
+        ("?q=65+9123+4567", vec![grace]),
+        ("?q=%2B6591234567", vec![grace]),
+        ("?q=999", vec![]),
+    ] {
+        let page = the_page(&pool, &cookie, q).await;
+        let expected: Vec<String> = expected.into_iter().map(|id| id.to_string()).collect();
+        assert_eq!(listed(&page), expected, "{q}");
+    }
+}
+
+#[sqlx::test]
+async fn a_percent_or_an_underscore_matches_only_itself(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let ready = a_lead(&pool, ada.id, "100% ready", "+6591230001").await;
+    let underscore = a_lead(&pool, ada.id, "under_score", "+6591230002").await;
+    a_lead(&pool, ada.id, "plainly", "+6591230003").await;
+
+    for (q, expected) in [
+        ("%25", vec![ready]),
+        ("%5F", vec![underscore]),
+        ("100%25", vec![ready]),
+        ("der%5Fsc", vec![underscore]),
+    ] {
+        let page = the_page(&pool, &cookie, &format!("?q={q}")).await;
+        let expected: Vec<String> = expected.into_iter().map(|id| id.to_string()).collect();
+        assert_eq!(listed(&page), expected, "q={q}");
+    }
+}
+
+#[sqlx::test]
+async fn a_lead_that_arrives_between_two_pages_shifts_nothing(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let grace = a_lead_minutes_ago(&pool, ada.id, "Grace Hopper", "+6591234567", 3).await;
+    let alan = a_lead_minutes_ago(&pool, ada.id, "Alan Turing", "+447700900123", 2).await;
+    let margaret = a_lead_minutes_ago(&pool, ada.id, "Margaret Hamilton", "+16505550123", 1).await;
+
+    let first = the_page(&pool, &cookie, "?limit=2").await;
+    assert_eq!(
+        listed(&first),
+        [margaret.to_string(), alan.to_string()],
+        "the two newest"
+    );
+    let cursor = first["next_cursor"].as_str().expect("a cursor to the rest");
+
+    let late = a_lead(&pool, ada.id, "Late Arrival", "+6598765432").await;
+
+    let second = the_page(&pool, &cookie, &format!("?limit=2&cursor={cursor}")).await;
+    assert_eq!(
+        listed(&second),
+        [grace.to_string()],
+        "the rest, and none of the new"
+    );
+    assert_eq!(second["next_cursor"], Value::Null, "the list is at its end");
+
+    let again = the_page(&pool, &cookie, "?limit=2").await;
+    assert_eq!(
+        listed(&again),
+        [late.to_string(), margaret.to_string()],
+        "a new page starts from the newest"
+    );
+}
+
+#[sqlx::test]
+async fn a_cursor_the_app_did_not_issue_answers_422(pool: PgPool) {
+    let (cookie, _) = signed_in(&pool, "ada@example.com").await;
+
+    for cursor in ["abc", "", &URL_SAFE_NO_PAD.encode("not a position")] {
+        let response = router(state(&pool, "development"))
+            .oneshot(list(&cookie, &format!("?cursor={cursor}")))
+            .await
+            .expect("the app responds");
+        expect_422(response, BAD_CURSOR, "a cursor the app did not issue").await;
+    }
+}
+
+#[sqlx::test]
+async fn the_list_answers_401_without_a_session(pool: PgPool) {
+    let response = router(state(&pool, "development"))
+        .oneshot(list("", ""))
+        .await
+        .expect("the app responds");
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = read_json(response).await;
+    assert_eq!(body["error"]["code"], "unauthorized");
+}
