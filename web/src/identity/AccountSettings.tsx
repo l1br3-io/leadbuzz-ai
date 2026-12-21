@@ -2,49 +2,27 @@ import { useState, type FormEvent } from "react";
 import { useNavigate, useOutletContext } from "react-router-dom";
 import { type ApiError, api, asApiError } from "../api/client";
 import type { Seller } from "../api/types/Seller";
-import { Page } from "../components/Page";
 
 const BUTTON =
   "w-fit rounded-md bg-neutral-900 px-4 py-2 font-medium text-sm text-white disabled:opacity-50";
-const OUTLINE =
-  "w-fit rounded-md border border-neutral-300 px-4 py-2 font-medium text-sm disabled:opacity-50";
 const DANGER =
   "w-fit rounded-md bg-red-700 px-4 py-2 font-medium text-sm text-white disabled:opacity-50";
 const INPUT = "rounded-md border border-neutral-300 px-3 py-2 text-base";
 
-/** `/settings`: the account. The name changes here, the session ends here,
- * and the account is deleted here, once its email is typed. */
+/** `/settings`: the account, in the frame every page of a seller's has.
+ * The name changes here, and the account is deleted here, once its email is
+ * typed. The session ends from the frame's sign-out. */
 export function AccountSettings() {
   const seller = useOutletContext<Seller>();
   const navigate = useNavigate();
-  const [signingOut, setSigningOut] = useState(false);
-
-  // The home asks who is signed in as it mounts, so the session's end is
-  // shown by the server's answer there, not assumed here.
-  async function signOut() {
-    setSigningOut(true);
-    await api.post("/api/auth/logout").catch(() => undefined);
-    navigate("/", { replace: true });
-  }
 
   return (
-    <Page>
+    <>
       <h1 className="font-semibold text-2xl tracking-tight">Settings</h1>
 
       <section className="flex flex-col gap-4">
         <h2 className="font-medium text-lg">Account</h2>
-        <p className="text-neutral-600 text-sm">
-          Signed in as <span className="text-neutral-900">{seller.email}</span>.
-        </p>
         <NameForm seller={seller} />
-        <button
-          type="button"
-          onClick={signOut}
-          disabled={signingOut}
-          className={OUTLINE}
-        >
-          Sign out
-        </button>
       </section>
 
       <section className="flex flex-col gap-4 border-t border-neutral-200 pt-4">
@@ -57,7 +35,7 @@ export function AccountSettings() {
           onDeleted={() => navigate("/", { replace: true })}
         />
       </section>
-    </Page>
+    </>
   );
 }
 

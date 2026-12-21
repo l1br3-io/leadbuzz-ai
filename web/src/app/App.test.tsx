@@ -17,6 +17,22 @@ const SELLER = {
   updated_at: "2026-12-21T00:00:00Z",
 };
 
+const ADA_LEAD = {
+  id: "9b2c7f4a-3c4d-4e5f-8a9b-1d2e3f4a5b6c",
+  name: "Ada Lovelace",
+  phone: "+6591234567",
+  source: "web_form",
+  campaign: null,
+  status: "new",
+  created_at: "2026-12-21T00:00:00Z",
+};
+
+const NO_LEADS = {
+  leads: [],
+  next_cursor: null,
+  counts: { new: 0, contacted: 0, qualified: 0, won: 0, lost: 0 },
+};
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -82,18 +98,58 @@ describe("App", () => {
 });
 
 describe("the home", () => {
-  it("offers Sign in to a guest, and nothing of an account", async () => {
-    stubApi({ "/api/me": signedOut });
+  it("offers Sign in to a guest, and asks for no leads", async () => {
+    const fetchMock = stubApi({ "/api/me": signedOut });
     window.history.replaceState({}, "", "/");
     render(<App />);
 
     expect(await screen.findByRole("link", { name: "Sign in" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Settings" })).toBeNull();
+    expect(callsTo(fetchMock, "/api/leads")).toBe(0);
   });
 
+  it("is a seller's inbox: their leads, each the way to its card", async () => {
+    stubApi({
+      "/api/me": () => json(200, SELLER),
+      "/api/leads": () =>
+        json(200, {
+          ...NO_LEADS,
+          leads: [ADA_LEAD],
+          counts: { ...NO_LEADS.counts, new: 1 },
+        }),
+    });
+    window.history.replaceState({}, "", "/");
+    render(<App />);
+
+    expect(
+      (await screen.findByRole("link", { name: /ada lovelace/i })).getAttribute(
+        "href",
+      ),
+    ).toBe(`/leads/${ADA_LEAD.id}`);
+    expect(address()).toBe("/");
+  });
+
+  it("says so at once to a seller with no leads", async () => {
+    stubApi({
+      "/api/me": () => json(200, SELLER),
+      "/api/leads": () => json(200, NO_LEADS),
+    });
+    window.history.replaceState({}, "", "/");
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { name: "No leads yet" }),
+    ).toBeTruthy();
+  });
+});
+
+describe("the header", () => {
   it("shows a seller's name, the way to settings, and sign-out", async () => {
-    stubApi({ "/api/me": () => json(200, SELLER) });
+    stubApi({
+      "/api/me": () => json(200, SELLER),
+      "/api/leads": () => json(200, NO_LEADS),
+    });
     window.history.replaceState({}, "", "/");
     render(<App />);
 
@@ -103,15 +159,34 @@ describe("the home", () => {
     expect(screen.getByText(/Signed in as/).textContent).toContain(
       "ada@example.com",
     );
-    expect(screen.getByRole("link", { name: "Settings" })).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "Settings" }).getAttribute("href"),
+    ).toBe("/settings");
     expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Sign in" })).toBeNull();
+  });
+
+  it("is on the settings page too, once, with the way back to the inbox", async () => {
+    const fetchMock = stubApi({ "/api/me": () => json(200, SELLER) });
+    window.history.replaceState({}, "", "/settings");
+    render(<App />);
+
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+    const signedInAs = screen.getAllByText(/Signed in as/);
+    expect(signedInAs).toHaveLength(1);
+    expect(signedInAs[0]?.textContent).toContain("ada@example.com");
+    expect(screen.getAllByRole("button", { name: "Sign out" })).toHaveLength(1);
+    expect(
+      screen.getByRole("link", { name: "leadbuzz" }).getAttribute("href"),
+    ).toBe("/");
+    expect(callsTo(fetchMock, "/api/leads")).toBe(0);
   });
 
   it("signs out on request, and is a guest's home again", async () => {
     let signedIn = true;
     const fetchMock = stubApi({
       "/api/me": () => (signedIn ? json(200, SELLER) : signedOut()),
+      "/api/leads": () => json(200, NO_LEADS),
       "/api/auth/logout": () => {
         signedIn = false;
         return noContent();

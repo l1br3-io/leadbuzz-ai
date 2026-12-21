@@ -1,67 +1,47 @@
 import { Link } from "react-router-dom";
-import { api } from "../api/client";
-import type { Seller } from "../api/types/Seller";
 import { Page } from "../components/Page";
 import { useSeller } from "../identity/useSeller";
+import { InboxPage } from "../leads/InboxPage";
+import { AppTitle, SignedInLayout } from "./SignedInLayout";
 
-/** `/`: what the app is called, and, by who is signed in, the way in or
- * the way around an account. */
+const BUTTON =
+  "w-fit rounded-md bg-neutral-900 px-4 py-2 font-medium text-sm text-white";
+
+/** `/`: the inbox for a seller; for anyone else, what the app is called and
+ * the way in. A reading of who is signed in that fails is not a guest's: the
+ * page waits for one that answers. */
 export function HomeView() {
   const { who, refresh } = useSeller();
 
+  if (who.status === "seller") {
+    return (
+      <SignedInLayout seller={who.seller} onSignedOut={refresh}>
+        <InboxPage />
+      </SignedInLayout>
+    );
+  }
+
   return (
     <Page>
-      <h1 className="font-semibold text-3xl tracking-tight">leadbuzz</h1>
-      {who.status === "seller" ? (
-        <Account seller={who.seller} onSignedOut={refresh} />
-      ) : (
+      <AppTitle />
+      {who.status === "failed" && (
+        <>
+          <p role="alert" className="text-neutral-600 text-sm">
+            Could not check who is signed in.
+          </p>
+          <button type="button" onClick={refresh} className={BUTTON}>
+            Try again
+          </button>
+        </>
+      )}
+      {who.status === "guest" && (
         <>
           <p className="text-neutral-600 text-sm">Sign in to continue.</p>
-          <Link
-            to="/sign-in"
-            className="w-fit rounded-md bg-neutral-900 px-4 py-2 font-medium text-sm text-white"
-          >
+          <Link to="/sign-in" className={BUTTON}>
             Sign in
           </Link>
         </>
       )}
     </Page>
-  );
-}
-
-function Account({
-  seller,
-  onSignedOut,
-}: {
-  seller: Seller;
-  onSignedOut: () => void;
-}) {
-  async function signOut() {
-    // Whether the server ended the session or not, `/api/me` is asked again,
-    // and the home is what that answer says.
-    await api.post("/api/auth/logout").catch(() => undefined);
-    onSignedOut();
-  }
-
-  return (
-    <>
-      <p className="text-sm">
-        Signed in as <span className="font-medium">{seller.name}</span> (
-        {seller.email})
-      </p>
-      <Link
-        to="/settings"
-        className="w-fit rounded-md bg-neutral-900 px-4 py-2 font-medium text-sm text-white"
-      >
-        Settings
-      </Link>
-      <button
-        type="button"
-        onClick={signOut}
-        className="w-fit rounded-md border border-neutral-300 px-4 py-2 font-medium text-sm"
-      >
-        Sign out
-      </button>
-    </>
   );
 }
