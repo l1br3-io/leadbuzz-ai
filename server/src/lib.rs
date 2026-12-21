@@ -6,6 +6,7 @@ pub mod error;
 pub mod health;
 pub mod identity;
 pub mod jobs;
+pub mod leads;
 pub mod web;
 
 use std::sync::Arc;
