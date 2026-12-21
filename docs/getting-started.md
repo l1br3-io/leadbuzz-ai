@@ -76,7 +76,7 @@ Common recipes (every recipe is silent on success and prints captured output on 
 - `just migrate`: applies pending migrations in `server/migrations/` to `LEADBUZZ_DATABASE_URL` (from the environment or `.env`).
 - `just build`: builds the PWA, embeds it into the Rust binary, and outputs `server/target/release/leadbuzz`.
 - `just run`: runs `server/target/release/leadbuzz` with `.env` (serves `/`, `/healthz`, and `/api/*` on `LEADBUZZ_BIND_ADDR`).
-- `just e2e`: builds the release binary, creates a scratch database, starts the binary on a free local port, runs Playwright phone-viewport tests in `web/e2e/`, then stops the binary and drops the scratch database.
+- `just e2e`: builds the release binary, creates a scratch database, starts the binary on a free local port with its output kept in a temporary file, runs Playwright phone-viewport tests in `web/e2e/` (the sign-in spec reads its link from that file, where a server without a Resend key writes the mail), then stops the binary, drops the scratch database, and removes the file.
 
 To refresh sqlx's offline query cache (`server/.sqlx/`) after changing a compile-time checked SQL query:
 
@@ -116,7 +116,7 @@ cd server && DATABASE_URL="postgres:///leadbuzz_dev?host=/var/run/postgresql" ca
 │   │   ├── error.rs       AppError JSON envelope and SQLx error mapping
 │   │   ├── health.rs      GET /healthz and Health TypeScript contract export
 │   │   ├── jobs.rs        Postgres jobs queue, FOR UPDATE SKIP LOCKED, worker loop
-│   │   ├── identity/      the Origin check on /api; sign-in and sessions build up here
+│   │   ├── identity/      sign-in by emailed link and by Google, sessions, sellers, and the Origin check on /api
 │   │   └── web.rs         embedded PWA serving, cache headers, CSP, SPA fallback
 │   └── tests/             API integration tests
 └── web/                   React + TypeScript + Tailwind CSS 4 PWA

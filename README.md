@@ -1,6 +1,6 @@
 # leadbuzz
 
-leadbuzz is a mobile-first lead CRM for solo sellers in SEA and Europe that captures leads from ads, web forms, and events into one inbox and buzzes the seller in seconds. Sellers open a lead card, reply from their own WhatsApp through a pre-filled deep link, and track status and notes in one place. This repository currently ships the core service foundation: one Rust binary serving the JSON API, Postgres migrations, a background jobs worker, and an installable React PWA shell.
+leadbuzz is a mobile-first lead CRM for solo sellers in SEA and Europe that captures leads from ads, web forms, and events into one inbox and buzzes the seller in seconds. Sellers open a lead card, reply from their own WhatsApp through a pre-filled deep link, and track status and notes in one place. This repository so far ships the core service foundation, sign-in, and the deployment: one Rust binary serving the JSON API, Postgres migrations, a background jobs worker, an installable React PWA shell, a seller's sign-in by an emailed link or with Google, and the scripts that put it on a server.
 
 > **Working name:** `leadbuzz` and the `LEADBUZZ_` configuration prefix are placeholders until final product naming and trademark checks are complete.
 
