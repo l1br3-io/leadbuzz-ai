@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::phone::is_e164;
+use super::{phone::is_e164, timeline};
 use crate::jobs;
 
 /// The job written when a lead arrives, which `push` handles. Its payload is
@@ -95,37 +95,91 @@ pub enum LeadsError {
     Database(#[from] sqlx::Error),
 }
 
-/// Makes a new lead, on the caller's transaction: what cannot be a card is
-/// refused before any write, then the row and one `leads.arrived` job. The
-/// caller commits.
+/// Inserts the lead or applies the dedupe rules, on the caller's transaction.
+/// The caller commits. A collision between two simultaneous inserts is caught
+/// here, so the caller's transaction stays usable.
 pub async fn ingest(tx: &mut PgConnection, inbound: InboundLead) -> Result<Ingested, LeadsError> {
     validate(&inbound)?;
 
-    let lead_id = Uuid::now_v7();
-    sqlx::query!(
-        r#"INSERT INTO leads (id, seller_id, name, phone, message, source, campaign, external_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
-        lead_id,
+    loop {
+        // The insert goes first, and the two unique indexes are the referee:
+        // whatever is already there, a repeat of one submission or a person's
+        // open card, makes this write nothing rather than fail.
+        let inserted = sqlx::query_scalar!(
+            r#"INSERT INTO leads (id, seller_id, name, phone, message, source, campaign, external_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+               ON CONFLICT DO NOTHING
+               RETURNING id"#,
+            Uuid::now_v7(),
+            inbound.seller_id,
+            inbound.name,
+            inbound.phone,
+            inbound.message,
+            inbound.source.as_str(),
+            inbound.campaign,
+            inbound.external_id,
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(lead_id) = inserted {
+            jobs::enqueue(
+                tx,
+                ARRIVED,
+                json!({ "lead_id": lead_id, "seller_id": inbound.seller_id }),
+                Utc::now(),
+            )
+            .await?;
+            return Ok(Ingested::Created { lead_id });
+        }
+
+        // Nothing was written, so one of the rules applies. The rules apply in
+        // order: a repeat of this submission, then a card that is still open.
+        if let Some(lead_id) = delivered_before(tx, &inbound).await? {
+            return Ok(Ingested::DeliveredTwice { lead_id });
+        }
+        if let Some(lead_id) = open_card(tx, &inbound).await? {
+            timeline::add_note(tx, lead_id, timeline::Author::System, &inbound.message).await?;
+            return Ok(Ingested::StillOpen { lead_id });
+        }
+
+        // The card that was in the way closed in the meantime: its person may
+        // have a new card, so the insert is tried again.
+    }
+}
+
+/// The lead this submission was first delivered as, if it was.
+async fn delivered_before(
+    tx: &mut PgConnection,
+    inbound: &InboundLead,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let Some(external_id) = inbound.external_id.as_deref() else {
+        return Ok(None);
+    };
+    sqlx::query_scalar!(
+        "SELECT id FROM leads WHERE seller_id = $1 AND source = $2 AND external_id = $3",
         inbound.seller_id,
-        inbound.name,
-        inbound.phone,
-        inbound.message,
         inbound.source.as_str(),
-        inbound.campaign,
-        inbound.external_id,
+        external_id,
     )
-    .execute(&mut *tx)
-    .await?;
+    .fetch_optional(tx)
+    .await
+}
 
-    jobs::enqueue(
-        tx,
-        ARRIVED,
-        json!({ "lead_id": lead_id, "seller_id": inbound.seller_id }),
-        Utc::now(),
+/// The person's card that is still open, if they have one.
+async fn open_card(
+    tx: &mut PgConnection,
+    inbound: &InboundLead,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar!(
+        "SELECT id FROM leads
+         WHERE seller_id = $1 AND phone = $2
+           AND status IN ('new', 'contacted', 'qualified')",
+        inbound.seller_id,
+        inbound.phone,
     )
-    .await?;
-
-    Ok(Ingested::Created { lead_id })
+    .fetch_optional(tx)
+    .await
 }
 
 /// Refuses what cannot be a card, so nothing is written for it. An unknown

@@ -3,6 +3,7 @@
 
 pub mod intake;
 pub mod phone;
+pub mod timeline;
 
 #[cfg(test)]
 mod tests;

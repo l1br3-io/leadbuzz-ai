@@ -31,6 +31,14 @@ fn a_lead(seller_id: Uuid) -> InboundLead {
     }
 }
 
+/// How many rows a statement with no parameters finds.
+async fn count(pool: &PgPool, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql)
+        .fetch_one(pool)
+        .await
+        .expect("rows are counted")
+}
+
 /// How many rows a statement finds. Its one parameter is a seller's id.
 async fn rows(pool: &PgPool, sql: &'static str, seller: Uuid) -> i64 {
     sqlx::query_scalar(sql)
@@ -38,6 +46,26 @@ async fn rows(pool: &PgPool, sql: &'static str, seller: Uuid) -> i64 {
         .fetch_one(pool)
         .await
         .expect("rows are counted")
+}
+
+/// `ingest` of `lead` on its own transaction, which then commits: what
+/// `ingest` answered, and whether the commit went through.
+async fn settled(pool: &PgPool, lead: InboundLead) -> (Result<Ingested, LeadsError>, bool) {
+    let mut tx = pool.begin().await.expect("a transaction");
+    let ingested = ingest(&mut tx, lead).await;
+    let committed = tx.commit().await.is_ok();
+    (ingested, committed)
+}
+
+/// A lead that `ingest` makes a new card of, on a transaction that commits:
+/// the card's id.
+async fn a_card(pool: &PgPool, lead: InboundLead) -> Uuid {
+    let (ingested, committed) = settled(pool, lead).await;
+    assert!(committed, "the transaction commits");
+    match ingested.expect("the lead is ingested") {
+        Ingested::Created { lead_id } => lead_id,
+        other => panic!("a new lead is created, not {other:?}"),
+    }
 }
 
 #[test]
@@ -125,11 +153,7 @@ async fn a_rollback_leaves_neither_the_lead_nor_the_job(pool: PgPool) {
         .await,
         0
     );
-    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
-        .fetch_one(&pool)
-        .await
-        .expect("the jobs are counted");
-    assert_eq!(jobs, 0);
+    assert_eq!(count(&pool, "SELECT count(*) FROM jobs").await, 0);
 }
 
 #[sqlx::test]
@@ -208,11 +232,11 @@ async fn a_lead_that_is_not_valid_is_refused_before_any_write(pool: PgPool) {
             0,
             "{why}: no lead is written"
         );
-        let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
-            .fetch_one(&pool)
-            .await
-            .expect("the jobs are counted");
-        assert_eq!(jobs, 0, "{why}: no job is written");
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM jobs").await,
+            0,
+            "{why}: no job is written"
+        );
     }
 }
 
@@ -275,6 +299,238 @@ async fn a_lead_needs_its_seller(pool: PgPool) {
 
     assert!(matches!(refused, LeadsError::Database(_)));
     tx.rollback().await.expect("the transaction rolls back");
+}
+
+// The dedupe rules. Each rule has its own database.
+
+#[sqlx::test]
+async fn a_submission_delivered_twice_is_one_lead(pool: PgPool) {
+    let ada = a_seller(&pool, "ada@example.com").await;
+    let first = a_card(&pool, a_lead(ada.id)).await;
+
+    let (again, committed) = settled(&pool, a_lead(ada.id)).await;
+
+    assert!(committed, "the transaction commits");
+    assert_eq!(
+        again.expect("the lead is ingested"),
+        Ingested::DeliveredTwice { lead_id: first }
+    );
+    assert_eq!(
+        rows(
+            &pool,
+            "SELECT count(*) FROM leads WHERE seller_id = $1",
+            ada.id
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM lead_notes").await, 0);
+    assert_eq!(count(&pool, "SELECT count(*) FROM jobs").await, 1);
+
+    // Another source with the same external id is another submission.
+    let mut other = a_lead(ada.id);
+    other.source = Source::MetaLeadAd;
+    other.phone = "+6598765432".to_owned();
+    assert_ne!(a_card(&pool, other).await, first);
+}
+
+#[sqlx::test]
+async fn the_same_person_while_their_card_is_open_adds_one_note_and_no_card(pool: PgPool) {
+    let ada = a_seller(&pool, "ada@example.com").await;
+    let first = a_card(&pool, a_lead(ada.id)).await;
+
+    for (repeats, set_status) in [
+        "UPDATE leads SET status = 'new' WHERE id = $1",
+        "UPDATE leads SET status = 'contacted' WHERE id = $1",
+        "UPDATE leads SET status = 'qualified' WHERE id = $1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let status = set_status.trim_start_matches("UPDATE leads SET status = '");
+        let status = status.trim_end_matches("' WHERE id = $1");
+        sqlx::query(set_status)
+            .bind(first)
+            .execute(&pool)
+            .await
+            .expect("the status is set");
+
+        let mut again = a_lead(ada.id);
+        again.external_id = Some("submission-2".to_owned());
+        again.message = "Is it still available? Please call.".to_owned();
+        let (again, committed) = settled(&pool, again).await;
+
+        assert!(committed, "{status}: the transaction commits");
+        assert_eq!(
+            again.expect("the lead is ingested"),
+            Ingested::StillOpen { lead_id: first },
+            "{status}: the card is open"
+        );
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM lead_notes").await,
+            repeats as i64 + 1
+        );
+    }
+
+    assert_eq!(
+        rows(
+            &pool,
+            "SELECT count(*) FROM leads WHERE seller_id = $1",
+            ada.id
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM jobs").await, 1);
+    let notes = sqlx::query_as::<_, (String, String)>("SELECT author, body FROM lead_notes")
+        .fetch_all(&pool)
+        .await
+        .expect("the notes are read");
+    let system_note = (
+        "system".to_owned(),
+        "Is it still available? Please call.".to_owned(),
+    );
+    assert_eq!(notes, vec![system_note; 3]);
+}
+
+#[sqlx::test]
+async fn the_same_person_once_their_card_is_closed_gets_a_new_card_and_a_new_event(pool: PgPool) {
+    let ada = a_seller(&pool, "ada@example.com").await;
+    let first = a_card(&pool, a_lead(ada.id)).await;
+
+    sqlx::query("UPDATE leads SET status = 'won' WHERE id = $1")
+        .bind(first)
+        .execute(&pool)
+        .await
+        .expect("the card is won");
+    let mut again = a_lead(ada.id);
+    again.external_id = Some("submission-2".to_owned());
+    let second = a_card(&pool, again).await;
+    assert_ne!(second, first, "a card once won is not an open card");
+
+    sqlx::query("UPDATE leads SET status = 'lost' WHERE id = $1")
+        .bind(second)
+        .execute(&pool)
+        .await
+        .expect("the card is lost");
+    let mut once_more = a_lead(ada.id);
+    once_more.external_id = Some("submission-3".to_owned());
+    let third = a_card(&pool, once_more).await;
+    assert_ne!(third, second, "a card once lost is not an open card");
+
+    assert_eq!(
+        rows(
+            &pool,
+            "SELECT count(*) FROM leads WHERE seller_id = $1",
+            ada.id
+        )
+        .await,
+        3
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM jobs").await,
+        3,
+        "one event per card"
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM lead_notes").await, 0);
+}
+
+#[sqlx::test]
+async fn no_rule_reaches_across_sellers(pool: PgPool) {
+    let ada = a_seller(&pool, "ada@example.com").await;
+    let bob = a_seller(&pool, "bob@example.com").await;
+
+    let adas = a_card(&pool, a_lead(ada.id)).await;
+    let bobs = a_card(&pool, a_lead(bob.id)).await;
+
+    assert_ne!(
+        bobs, adas,
+        "the same person and the same submission are another seller's own card"
+    );
+}
+
+#[sqlx::test]
+async fn two_ingests_of_one_phone_at_once_leave_one_card(pool: PgPool) {
+    let ada = a_seller(&pool, "ada@example.com").await;
+    let mut one = a_lead(ada.id);
+    one.external_id = Some("submission-1".to_owned());
+    let mut other = a_lead(ada.id);
+    other.external_id = Some("submission-2".to_owned());
+
+    // Each on its own transaction, and both are waited for.
+    let (first, second) = tokio::join!(settled(&pool, one), settled(&pool, other));
+
+    assert!(
+        first.1 && second.1,
+        "both transactions commit: {first:?} {second:?}"
+    );
+    let outcomes = [
+        first.0.expect("the first lead is ingested"),
+        second.0.expect("the second lead is ingested"),
+    ];
+    let created = outcomes
+        .iter()
+        .find_map(|outcome| match outcome {
+            Ingested::Created { lead_id } => Some(*lead_id),
+            _ => None,
+        })
+        .expect("one of them is a new card");
+    assert!(
+        outcomes.contains(&Ingested::StillOpen { lead_id: created }),
+        "the other finds that card open: {outcomes:?}"
+    );
+    assert_eq!(
+        rows(
+            &pool,
+            "SELECT count(*) FROM leads WHERE seller_id = $1",
+            ada.id
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM jobs").await,
+        1,
+        "one event"
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM lead_notes").await,
+        1,
+        "at most one note"
+    );
+}
+
+#[sqlx::test]
+async fn deleting_a_seller_removes_its_leads_its_events_and_its_notes(pool: PgPool) {
+    let ada = a_seller(&pool, "ada@example.com").await;
+    let lead_id = a_card(&pool, a_lead(ada.id)).await;
+    // A repeat while the card is open leaves a note.
+    let mut again = a_lead(ada.id);
+    again.external_id = Some("submission-2".to_owned());
+    assert_eq!(
+        settled(&pool, again).await.0.expect("the lead is ingested"),
+        Ingested::StillOpen { lead_id }
+    );
+    sqlx::query(
+        "INSERT INTO lead_status_events (id, lead_id, from_status, to_status)
+         VALUES ($1, $2, 'new', 'contacted')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(lead_id)
+    .execute(&pool)
+    .await
+    .expect("a status event is written");
+
+    seller::delete(&pool, ada.id)
+        .await
+        .expect("the seller is deleted");
+
+    assert_eq!(count(&pool, "SELECT count(*) FROM leads").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM lead_status_events").await,
+        0
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM lead_notes").await, 0);
 }
 
 // The phone number.
