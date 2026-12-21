@@ -10,6 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::{signed_in, state};
 use leadbuzz::leads::intake::{InboundLead, Ingested, Source, ingest};
+use leadbuzz::leads::timeline::{Author, add_note};
 use leadbuzz::router;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -385,4 +386,230 @@ async fn the_list_answers_401_without_a_session(pool: PgPool) {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let body = read_json(response).await;
     assert_eq!(body["error"]["code"], "unauthorized");
+}
+
+// The card.
+
+/// A lead with a campaign tag, made from the web form.
+async fn a_lead_in_campaign(pool: &PgPool, seller: Uuid, campaign: &str) -> Uuid {
+    let mut tx = pool.begin().await.expect("a transaction");
+    let ingested = ingest(
+        &mut tx,
+        InboundLead {
+            seller_id: seller,
+            name: "Grace Hopper".to_owned(),
+            phone: "+6591234567".to_owned(),
+            message: "Is it still available?".to_owned(),
+            source: Source::WebForm,
+            campaign: Some(campaign.to_owned()),
+            external_id: None,
+        },
+    )
+    .await
+    .expect("the lead is ingested");
+    tx.commit().await.expect("the transaction commits");
+
+    match ingested {
+        Ingested::Created { lead_id } => lead_id,
+        other => panic!("a new lead is created, not {other:?}"),
+    }
+}
+
+/// A status change, written straight into the lead's timeline. Returns its id.
+async fn a_status_change(pool: &PgPool, lead: Uuid, from: &'static str, to: &'static str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO lead_status_events (id, lead_id, from_status, to_status)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(id)
+    .bind(lead)
+    .bind(from)
+    .bind(to)
+    .execute(pool)
+    .await
+    .expect("a status change is written");
+    id
+}
+
+/// A note on a lead, by `author`, the one way a note is written.
+async fn a_note(pool: &PgPool, lead: Uuid, author: Author, body: &str) -> Uuid {
+    let mut conn = pool.acquire().await.expect("a connection");
+    add_note(&mut conn, lead, author, body)
+        .await
+        .expect("a note is written")
+}
+
+/// The status change's time, moved back by `minutes`.
+async fn the_change_was(pool: &PgPool, event: Uuid, minutes: i32) {
+    sqlx::query(
+        "UPDATE lead_status_events
+         SET changed_at = now() - ($1::int * interval '1 minute')
+         WHERE id = $2",
+    )
+    .bind(minutes)
+    .bind(event)
+    .execute(pool)
+    .await
+    .expect("the change is moved back");
+}
+
+/// The note's time, moved back by `minutes`.
+async fn the_note_was(pool: &PgPool, note: Uuid, minutes: i32) {
+    sqlx::query(
+        "UPDATE lead_notes SET created_at = now() - ($1::int * interval '1 minute')
+         WHERE id = $2",
+    )
+    .bind(minutes)
+    .bind(note)
+    .execute(pool)
+    .await
+    .expect("the note is moved back");
+}
+
+/// `GET /api/leads/{id}` with the session's cookie.
+fn card(cookie: &str, id: &str) -> Request<Body> {
+    Request::builder()
+        .uri(format!("/api/leads/{id}"))
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .expect("build request")
+}
+
+/// What `GET /api/leads/{id}` answers, as `cookie`'s seller.
+async fn the_card(pool: &PgPool, cookie: &str, id: &str) -> Response {
+    router(state(pool, "development"))
+        .oneshot(card(cookie, id))
+        .await
+        .expect("the app responds")
+}
+
+#[sqlx::test]
+async fn a_card_shows_the_lead_and_what_happened_to_it_in_time_order(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let lead = a_lead_in_campaign(&pool, ada.id, "launch-offer").await;
+    arrived_minutes_ago(&pool, lead, 10).await;
+
+    // Written events first and notes second, and not in the order they had.
+    let to_contacted = a_status_change(&pool, lead, "new", "contacted").await;
+    let to_qualified = a_status_change(&pool, lead, "contacted", "qualified").await;
+    let called = a_note(&pool, lead, Author::Seller, "Called back, no answer.").await;
+    let again = a_note(&pool, lead, Author::System, "Is it still available?").await;
+    the_change_was(&pool, to_contacted, 8).await;
+    the_note_was(&pool, called, 6).await;
+    the_note_was(&pool, again, 4).await;
+    the_change_was(&pool, to_qualified, 2).await;
+    sqlx::query("UPDATE leads SET status = 'qualified' WHERE id = $1")
+        .bind(lead)
+        .execute(&pool)
+        .await
+        .expect("the lead's status follows its last change");
+
+    let response = the_card(&pool, &cookie, &lead.to_string()).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = read_json(response).await;
+    let at = |i: usize| body["timeline"][i]["at"].clone();
+    assert_eq!(
+        body,
+        json!({
+            "id": lead.to_string(),
+            "name": "Grace Hopper",
+            "phone": "+6591234567",
+            "source": "web_form",
+            "campaign": "launch-offer",
+            "status": "qualified",
+            "created_at": body["created_at"],
+            "message": "Is it still available?",
+            "updated_at": body["updated_at"],
+            "timeline": [
+                { "kind": "arrived", "at": body["created_at"], "source": "web_form", "campaign": "launch-offer" },
+                { "kind": "status", "at": at(1), "from": "new", "to": "contacted" },
+                { "kind": "note", "id": called.to_string(), "at": at(2), "author": "seller",
+                  "body": "Called back, no answer.", "updated_at": body["timeline"][2]["updated_at"] },
+                { "kind": "note", "id": again.to_string(), "at": at(3), "author": "system",
+                  "body": "Is it still available?", "updated_at": body["timeline"][3]["updated_at"] },
+                { "kind": "status", "at": at(4), "from": "contacted", "to": "qualified" },
+            ],
+        })
+    );
+    for i in 1..5 {
+        assert!(
+            body["timeline"][i - 1]["at"].as_str() <= body["timeline"][i]["at"].as_str(),
+            "the timeline is in time order: {}",
+            body["timeline"]
+        );
+    }
+}
+
+#[sqlx::test]
+async fn a_card_of_a_lead_with_nothing_on_it_yet_is_the_arrival_alone(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let lead = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+
+    let response = the_card(&pool, &cookie, &lead.to_string()).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = read_json(response).await;
+    assert_eq!(
+        body["timeline"],
+        json!([{ "kind": "arrived", "at": body["created_at"], "source": "web_form", "campaign": null }])
+    );
+    assert_eq!(body["status"], "new");
+}
+
+#[sqlx::test]
+async fn a_note_at_the_arrival_s_time_comes_after_the_arrival(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let lead = a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+    let note = a_note(&pool, lead, Author::Seller, "Called back, no answer.").await;
+    // What a note written in the lead's own transaction would have: one `now()`.
+    sqlx::query(
+        "UPDATE lead_notes
+         SET created_at = (SELECT created_at FROM leads WHERE id = $1)
+         WHERE id = $2",
+    )
+    .bind(lead)
+    .bind(note)
+    .execute(&pool)
+    .await
+    .expect("the note is moved to the arrival's time");
+
+    let response = the_card(&pool, &cookie, &lead.to_string()).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = read_json(response).await;
+    let kinds: Vec<&str> = body["timeline"]
+        .as_array()
+        .expect("a timeline")
+        .iter()
+        .map(|entry| entry["kind"].as_str().expect("a kind"))
+        .collect();
+    assert_eq!(kinds, ["arrived", "note"]);
+}
+
+#[sqlx::test]
+async fn another_seller_s_lead_answers_404_on_the_card(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let (_, bob) = signed_in(&pool, "bob@example.com").await;
+    let bobs = a_lead(&pool, bob.id, "Edsger Dijkstra", "+31201234567").await;
+    a_lead(&pool, ada.id, "Grace Hopper", "+6591234567").await;
+
+    for id in [
+        bobs.to_string(),
+        Uuid::now_v7().to_string(),
+        "not-a-lead".to_owned(),
+    ] {
+        let response = the_card(&pool, &cookie, &id).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{id}");
+        let body = read_json(response).await;
+        assert_eq!(body["error"]["code"], "not_found", "{id}");
+    }
+}
+
+#[sqlx::test]
+async fn the_card_answers_401_without_a_session(pool: PgPool) {
+    let response = the_card(&pool, "", &Uuid::now_v7().to_string()).await;
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

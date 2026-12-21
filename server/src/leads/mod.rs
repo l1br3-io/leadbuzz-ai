@@ -11,12 +11,14 @@ pub mod lead;
 pub mod phone;
 pub mod timeline;
 
-pub use lead::{LeadCounts, LeadItem, LeadPage, Status};
+pub use lead::{Lead, LeadCounts, LeadItem, LeadPage, Status, get_lead};
 
 /// The module's routes, as the `/api` router mounts them: `/leads`, the
-/// signed-in seller's inbox.
+/// signed-in seller's inbox, and `/leads/{id}`, one of its cards.
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/leads", get(lead::list))
+    Router::new()
+        .route("/leads", get(lead::list))
+        .route("/leads/{id}", get(lead::card))
 }
 
 #[cfg(test)]

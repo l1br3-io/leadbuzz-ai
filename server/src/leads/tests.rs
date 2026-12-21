@@ -12,8 +12,12 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::intake::{ARRIVED, InboundLead, Ingested, InvalidLead, LeadsError, Source, ingest};
-use super::lead::{LeadCounts, LeadItem, LeadPage, Search, Status, decode_cursor, encode_cursor};
+use super::lead::{
+    Lead, LeadCard, LeadCounts, LeadItem, LeadPage, Search, Status, decode_cursor, encode_cursor,
+    get_lead,
+};
 use super::phone::{is_e164, normalize_phone};
+use super::timeline::{Author, TimelineItem};
 
 // The intake, on a database. Each test has its own database.
 
@@ -540,6 +544,30 @@ async fn deleting_a_seller_removes_its_leads_its_events_and_its_notes(pool: PgPo
     assert_eq!(count(&pool, "SELECT count(*) FROM lead_notes").await, 0);
 }
 
+// The card.
+
+#[sqlx::test]
+async fn a_lead_is_read_through_its_own_seller(pool: PgPool) {
+    let ada = a_seller(&pool, "ada@example.com").await;
+    let bob = a_seller(&pool, "bob@example.com").await;
+    let lead_id = a_card(&pool, a_lead(ada.id)).await;
+    a_card(&pool, a_lead(bob.id)).await;
+    let mut conn = pool.acquire().await.expect("a connection");
+
+    let read = get_lead(&mut conn, ada.id, lead_id)
+        .await
+        .expect("the lead is read");
+
+    assert_eq!(read.map(|lead| lead.id), Some(lead_id));
+    assert_eq!(
+        get_lead(&mut conn, bob.id, lead_id)
+            .await
+            .expect("the question is answered"),
+        None,
+        "another seller's lead does not exist"
+    );
+}
+
 // The list's cursor and search.
 
 #[test]
@@ -624,8 +652,13 @@ fn a_status_and_a_source_are_named_the_same_way_by_the_database_and_the_api() {
         assert_eq!(json!(source), source.as_str());
         assert_eq!(Source::from_name(source.as_str()), Some(source));
     }
+    for author in [Author::Seller, Author::System] {
+        assert_eq!(json!(author), author.as_str());
+        assert_eq!(Author::from_name(author.as_str()), Some(author));
+    }
     assert_eq!(Status::from_name("pending"), None);
     assert_eq!(Source::from_name("carrier_pigeon"), None);
+    assert_eq!(Author::from_name("ada"), None);
 }
 
 // The phone number.
@@ -710,6 +743,10 @@ fn exported_types() -> Vec<Exported> {
         ("LeadItem", LeadItem::export),
         ("LeadCounts", LeadCounts::export),
         ("LeadPage", LeadPage::export),
+        ("Author", Author::export),
+        ("TimelineItem", TimelineItem::export),
+        ("Lead", Lead::export),
+        ("LeadCard", LeadCard::export),
     ]
 }
 

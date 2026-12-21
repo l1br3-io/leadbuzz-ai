@@ -1,17 +1,18 @@
-//! A lead as the API lists it, and the pages of the inbox.
+//! A lead as the API shows it: the pages of the inbox, and a lead's card.
 
 use axum::Json;
-use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, State};
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Postgres};
+use sqlx::{PgConnection, PgPool, Postgres};
 use ts_rs::TS;
 use uuid::Uuid;
 
 use super::intake::Source;
+use super::timeline::{self, TimelineItem};
 use crate::AppError;
 use crate::AppState;
 use crate::identity::auth::CurrentSeller;
@@ -119,6 +120,32 @@ pub struct LeadPage {
     /// its last lead.
     pub next_cursor: Option<String>,
     pub counts: LeadCounts,
+}
+
+/// A lead in full: the list's lead, with what the person wrote and when the
+/// card last changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export_to = "Lead.ts")]
+pub struct Lead {
+    pub id: Uuid,
+    pub name: String,
+    pub phone: String,
+    pub source: Source,
+    pub campaign: Option<String>,
+    pub status: Status,
+    pub created_at: DateTime<Utc>,
+    pub message: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A lead's card: the lead, and what happened to it.
+#[derive(Debug, Serialize, TS)]
+#[ts(export_to = "LeadCard.ts")]
+pub struct LeadCard {
+    #[serde(flatten)]
+    pub lead: Lead,
+    /// In time order, the arrival first.
+    pub timeline: Vec<TimelineItem>,
 }
 
 /// What `q` of a search becomes: a pattern for the name, and its digits for
@@ -289,4 +316,43 @@ pub(super) async fn list(
         )
         .await?,
     ))
+}
+
+/// The lead `lead_id` of the seller `seller_id`, read on `tx`. `None` when the
+/// seller has no such lead, whoever else does: that is the one answer another
+/// seller's lead gets.
+pub async fn get_lead(
+    tx: &mut PgConnection,
+    seller_id: Uuid,
+    lead_id: Uuid,
+) -> Result<Option<Lead>, sqlx::Error> {
+    sqlx::query_as!(
+        Lead,
+        r#"SELECT id, name, phone, campaign, created_at, message, updated_at,
+                  source as "source: Source", status as "status: Status"
+           FROM leads
+           WHERE seller_id = $1 AND id = $2"#,
+        seller_id,
+        lead_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await
+}
+
+/// Handles `GET /api/leads/{id}`: the signed-in seller's lead and its
+/// timeline. An id that is not one of the seller's leads answers 404, whether
+/// it is another seller's, nobody's, or not an id at all.
+pub(super) async fn card(
+    State(state): State<AppState>,
+    CurrentSeller(seller): CurrentSeller,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<LeadCard>, AppError> {
+    let Path(lead_id) = id.map_err(|_| AppError::NotFound)?;
+    let mut conn = state.db.acquire().await?;
+    let lead = get_lead(&mut conn, seller.id, lead_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let timeline = timeline::of(&mut conn, &lead).await?;
+
+    Ok(Json(LeadCard { lead, timeline }))
 }
