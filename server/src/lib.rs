@@ -28,10 +28,13 @@ pub struct AppState {
 /// the PWA.
 pub fn router(state: AppState) -> Router {
     let services = identity::Services::new(&state.config);
+    // One limiter for the whole API: its keys name their route, so the form's
+    // and identity's buckets never meet.
+    let limiter = Arc::clone(&services.limiter);
     let modules = Router::new()
         .merge(identity::routes(services))
         .merge(leads::routes())
-        .merge(web_forms::routes());
+        .merge(web_forms::routes(limiter));
     let api = api_router(&state, modules);
     web::router_with_assets(state, Arc::new(web::EmbeddedAssets::new()), api)
 }

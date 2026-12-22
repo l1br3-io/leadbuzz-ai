@@ -3,11 +3,18 @@
 
 mod common;
 
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::connect_info::ConnectInfo;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::Response;
 use common::{OWN_ORIGIN, signed_in, state};
 use leadbuzz::error::REQUEST_ID_HEADER;
+use leadbuzz::identity::rate_limit::{FakeClock, RateLimiter};
 use leadbuzz::identity::session;
 use leadbuzz::router;
 use serde_json::{Value, json};
@@ -16,6 +23,9 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const BAD_SWITCH: &str = "send a JSON body with enabled, true or false";
+/// An address a submission comes from, when the test does not vary it.
+const A_CLIENT: &str = "203.0.113.7";
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// `GET /api/form` with the session's cookie.
 fn ask(cookie: Option<&str>) -> Request<Body> {
@@ -49,12 +59,43 @@ async fn read_json(response: Response) -> Value {
     serde_json::from_slice(&bytes).expect("a json body")
 }
 
-/// What a request to `/api/form` answers.
+/// What a request to `/api/form`, or any other route of the binary's router,
+/// answers. The router is built per request, so its limiter is fresh each
+/// time: these answers are never the limit's.
 async fn answered(pool: &PgPool, request: Request<Body>) -> Response {
     router(state(pool, "development"))
         .oneshot(request)
         .await
         .expect("the app responds")
+}
+
+/// The `/api` router with this module's routes, under one limiter whose clock
+/// the test moves. A seller signs in by a session row here, so none of
+/// identity's routes is needed.
+fn limited_app(pool: &PgPool) -> (Router, Arc<FakeClock>) {
+    let clock = Arc::new(FakeClock::default());
+    let state = state(pool, "development");
+    let routes = leadbuzz::web_forms::routes(Arc::new(RateLimiter::with_clock(clock.clone())));
+    let api = leadbuzz::api_router(&state, Router::new().merge(routes));
+
+    (Router::new().nest("/api", api).with_state(state), clock)
+}
+
+/// What `app`, one router for a whole test, answers.
+async fn answered_by(app: &Router, request: Request<Body>) -> Response {
+    app.clone()
+        .oneshot(request)
+        .await
+        .expect("the app responds")
+}
+
+/// The wait an answer names, in the seconds of its `Retry-After`.
+fn retry_after(response: &Response) -> Option<u64> {
+    response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
 }
 
 /// How many rows a statement with no parameters finds.
@@ -353,14 +394,24 @@ const BAD_MESSAGE: &str = "a message has at most 2000 characters";
 
 /// `POST /api/public/forms/<slug>/leads` with `body`, as the page sends one:
 /// from our own origin and signed out, under a request id the test chose, so
-/// that the answers to several submissions compare whole.
+/// that the answers to several submissions compare whole. It comes from
+/// [`A_CLIENT`]; [`submitted_from`] names another address.
 fn submit(slug: &str, body: &str) -> Request<Body> {
+    submitted_from(A_CLIENT, slug, body)
+}
+
+/// A submission of `body` to the form at `slug`, as the client address
+/// `client` sends it. The peer is loopback, as it is behind the proxy, so the
+/// last `X-Forwarded-For` value names the client.
+fn submitted_from(client: &str, slug: &str, body: &str) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri(format!("/api/public/forms/{slug}/leads"))
         .header(header::ORIGIN, OWN_ORIGIN)
         .header(header::CONTENT_TYPE, "application/json")
         .header(REQUEST_ID_HEADER, "the-submit")
+        .header("x-forwarded-for", client)
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
         .body(Body::from(body.to_owned()))
         .expect("build request")
 }
@@ -682,4 +733,164 @@ async fn a_body_that_is_not_a_submission_answers_422_and_nothing_is_written(pool
         (how_many_leads(&pool).await, how_many_arrivals(&pool).await),
         (0, 0)
     );
+}
+
+// The limit.
+
+/// `count` submissions, each from another person, as the page sends them.
+fn people(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|n| {
+            let mut submission = a_submission(Uuid::now_v7());
+            submission["phone"] = json!(format!("+65 9123 {n:04}"));
+            submission
+        })
+        .collect()
+}
+
+#[sqlx::test]
+async fn the_eleventh_submission_from_one_address_to_one_form_in_a_minute_answers_429(
+    pool: PgPool,
+) {
+    let slug = an_open_form(&pool).await;
+    let (app, _clock) = limited_app(&pool);
+
+    for (n, submission) in people(10).into_iter().enumerate() {
+        let accepted = answered_by(&app, submit(&slug, &submission.to_string())).await;
+
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED, "submission {n}");
+    }
+    let limited = answered_by(
+        &app,
+        submit(&slug, &a_submission(Uuid::now_v7()).to_string()),
+    )
+    .await;
+
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(read_json(limited).await["error"]["code"], "rate_limited");
+    assert_eq!(
+        (how_many_leads(&pool).await, how_many_arrivals(&pool).await),
+        (10, 10),
+        "a refused request writes nothing"
+    );
+}
+
+#[sqlx::test]
+async fn an_over_the_limit_answer_names_the_wait_in_retry_after(pool: PgPool) {
+    let slug = an_open_form(&pool).await;
+    let (app, _clock) = limited_app(&pool);
+
+    for submission in people(10) {
+        answered_by(&app, submit(&slug, &submission.to_string())).await;
+    }
+    let limited = answered_by(
+        &app,
+        submit(&slug, &a_submission(Uuid::now_v7()).to_string()),
+    )
+    .await;
+
+    let wait = retry_after(&limited).expect("Retry-After names the wait");
+    assert!(
+        (1..=60).contains(&wait),
+        "the wait is up to a minute: {wait}"
+    );
+}
+
+#[sqlx::test]
+async fn the_limit_is_the_address_s_and_the_form_s(pool: PgPool) {
+    let (ada_cookie, _) = signed_in(&pool, "ada@example.com").await;
+    let (bob_cookie, _) = signed_in(&pool, "bob@example.com").await;
+    let adas = the_slug(&pool, &ada_cookie).await;
+    let bobs = the_slug(&pool, &bob_cookie).await;
+    let (app, _clock) = limited_app(&pool);
+
+    for submission in people(10) {
+        assert_eq!(
+            answered_by(&app, submit(&adas, &submission.to_string()))
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    let one_more = people(1)[0].to_string();
+    assert_eq!(
+        answered_by(&app, submit(&adas, &one_more)).await.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "the address is over the limit for this form"
+    );
+
+    // Another address is served, for the same form.
+    assert_eq!(
+        answered_by(&app, submitted_from("198.51.100.7", &adas, &one_more))
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+
+    // So is the limited address, for another form.
+    assert_eq!(
+        answered_by(&app, submit(&bobs, &one_more)).await.status(),
+        StatusCode::ACCEPTED
+    );
+}
+
+#[sqlx::test]
+async fn once_the_window_has_passed_the_address_is_allowed_again(pool: PgPool) {
+    let slug = an_open_form(&pool).await;
+    let (app, clock) = limited_app(&pool);
+
+    for submission in people(10) {
+        answered_by(&app, submit(&slug, &submission.to_string())).await;
+    }
+    let one_more = people(1)[0].to_string();
+    assert_eq!(
+        answered_by(&app, submit(&slug, &one_more)).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    clock.advance(2 * MINUTE);
+
+    assert_eq!(
+        answered_by(&app, submit(&slug, &one_more)).await.status(),
+        StatusCode::ACCEPTED
+    );
+}
+
+#[sqlx::test]
+async fn a_refused_submission_reaches_neither_the_intake_nor_the_honeypot(pool: PgPool) {
+    let slug = an_open_form(&pool).await;
+    let (app, _clock) = limited_app(&pool);
+
+    for submission in people(10) {
+        answered_by(&app, submit(&slug, &submission.to_string())).await;
+    }
+
+    let mut filled = a_submission(Uuid::now_v7());
+    filled["company"] = json!("Acme Pty Ltd");
+    let refused = answered_by(&app, submit(&slug, &filled.to_string())).await;
+
+    assert_eq!(
+        refused.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "the limit comes first: the honeypot alone would answer 202"
+    );
+    assert_eq!(
+        (how_many_leads(&pool).await, how_many_arrivals(&pool).await),
+        (10, 10)
+    );
+}
+
+#[sqlx::test]
+async fn the_binary_s_router_submits_with_its_own_limiter(pool: PgPool) {
+    // The router the binary serves, with the limiter it wires in.
+    let slug = an_open_form(&pool).await;
+
+    let response = answered(
+        &pool,
+        submit(&slug, &a_submission(Uuid::now_v7()).to_string()),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(how_many_leads(&pool).await, 1);
 }

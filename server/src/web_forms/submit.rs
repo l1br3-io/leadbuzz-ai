@@ -1,10 +1,13 @@
 //! The public endpoints of a seller's form: what the page reads, and what a
 //! lead submits to it.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::HeaderValue;
 use axum::http::StatusCode;
 use axum::http::header;
@@ -16,6 +19,8 @@ use uuid::Uuid;
 
 use crate::AppError;
 use crate::AppState;
+use crate::identity::client_ip::ClientIp;
+use crate::identity::rate_limit::RateLimiter;
 use crate::leads::intake::{InboundLead, InvalidLead, LeadsError, Source, ingest};
 use crate::leads::phone::normalize_phone;
 
@@ -23,6 +28,9 @@ const BAD_SUBMISSION: &str =
     "send a JSON body with name, phone, message, submission_id, and company";
 /// What a submitter whose phone has no country code is told.
 const BAD_PHONE: &str = "Include the country code, for example +65 9123 4567";
+/// How many submissions one address may make to one form in a minute.
+const SUBMIT_LIMIT: u32 = 10;
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// What `GET /api/public/forms/:slug` answers: whose form the page is, and
 /// the id of this page view.
@@ -98,10 +106,20 @@ pub(super) async fn page(
 /// is already in the inbox.
 pub(super) async fn submit(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
     slug: Result<Path<String>, PathRejection>,
     payload: Result<Json<Submission>, JsonRejection>,
 ) -> Result<StatusCode, AppError> {
     let Path(slug) = slug.map_err(|_| AppError::NotFound)?;
+
+    // The limit is the first thing a submission meets, and every submission
+    // counts, whatever it holds: one refused reaches neither the form, nor
+    // the honeypot, nor the intake.
+    if let Some(retry_after) = limiter.check(&format!("form/{slug}/{ip}"), SUBMIT_LIMIT, MINUTE) {
+        return Err(AppError::TooManyRequests { retry_after });
+    }
+
     let mut tx = state.db.begin().await?;
 
     // The form comes first, whatever the body holds: an unknown slug and a
