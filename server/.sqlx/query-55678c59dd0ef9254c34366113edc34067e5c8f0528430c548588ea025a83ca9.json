@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO lead_forms (seller_id, slug) VALUES ($1, $2)\n         ON CONFLICT (seller_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "55678c59dd0ef9254c34366113edc34067e5c8f0528430c548588ea025a83ca9"
+}
