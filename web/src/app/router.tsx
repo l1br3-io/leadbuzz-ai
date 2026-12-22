@@ -5,6 +5,7 @@ import { SignInPage } from "../identity/SignInPage";
 import { LeadCardPage } from "../leads/LeadCardPage";
 import { HomeView } from "./Home";
 import { RequireSeller } from "./RequireSeller";
+import { FormSettingsPage } from "../web-forms/FormSettingsPage";
 
 export function NotFoundView() {
   return (
@@ -36,7 +37,10 @@ export function createAppRouter() {
     {
       path: "/settings",
       element: <RequireSeller />,
-      children: [{ index: true, element: <AccountSettings /> }],
+      children: [
+        { index: true, element: <AccountSettings /> },
+        { path: "form", element: <FormSettingsPage /> },
+      ],
     },
     {
       path: "/leads/:id",

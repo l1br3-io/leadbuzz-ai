@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import type { LeadCounts } from "../api/types/LeadCounts";
 import type { LeadItem } from "../api/types/LeadItem";
@@ -45,7 +46,8 @@ function path(
 
 /** The inbox: the signed-in seller's leads, newest first, filtered by status
  * and by search, a page at a time. The count on each chip is the whole
- * inbox's, whatever the filter. */
+ * inbox's, whatever the filter. The list does not change while the page is
+ * open, so it is asked for again whenever the page comes back into view. */
 export function InboxPage() {
   const [status, setStatus] = useState<Status | null>(null);
   const [typed, setTyped] = useState("");
@@ -90,6 +92,17 @@ export function InboxPage() {
 
   useEffect(() => {
     ask();
+  }, [ask]);
+
+  // `visibilitychange` fires both ways, on hidden and on visible alike.
+  useEffect(() => {
+    const reload = () => {
+      if (document.visibilityState === "visible") {
+        ask();
+      }
+    };
+    document.addEventListener("visibilitychange", reload);
+    return () => document.removeEventListener("visibilitychange", reload);
   }, [ask]);
 
   function loadMore() {
@@ -160,9 +173,20 @@ export function InboxPage() {
       {showing.phase === "failed" && <CouldNotLoad onRetry={ask} />}
       {showing.phase === "shown" && showing.leads.length === 0 && (
         <EmptyState title={filtered ? "No matching leads" : "No leads yet"}>
-          {filtered
-            ? "Try another search, or another status."
-            : "Leads are listed here as they come in."}
+          {filtered ? (
+            "Try another search, or another status."
+          ) : (
+            <>
+              Leads are listed here as they come in.{" "}
+              <Link
+                to="/settings/form"
+                className="underline underline-offset-4"
+              >
+                Share your lead form
+              </Link>{" "}
+              to get your first.
+            </>
+          )}
         </EmptyState>
       )}
       {showing.phase === "shown" && showing.leads.length > 0 && (

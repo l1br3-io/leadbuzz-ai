@@ -99,6 +99,16 @@ describe("the account page", () => {
     ).toBe(true);
   });
 
+  it("lists the way to the lead form", async () => {
+    signedInSettings();
+
+    expect(
+      (await screen.findByRole("link", { name: "Lead form" })).getAttribute(
+        "href",
+      ),
+    ).toBe("/settings/form");
+  });
+
   it("saves a valid name, and says so", async () => {
     const fetchMock = signedInSettings({
       "PATCH /api/me": () => json(200, { ...SELLER, name: "Grace Hopper" }),

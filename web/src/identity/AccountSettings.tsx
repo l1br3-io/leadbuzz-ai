@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { useNavigate, useOutletContext } from "react-router-dom";
+import { Link, useNavigate, useOutletContext } from "react-router-dom";
 import { type ApiError, api, asApiError } from "../api/client";
 import type { Seller } from "../api/types/Seller";
 
@@ -11,7 +11,8 @@ const INPUT = "rounded-md border border-neutral-300 px-3 py-2 text-base";
 
 /** `/settings`: the account, in the frame every page of a seller's has.
  * The name changes here, and the account is deleted here, once its email is
- * typed. The session ends from the frame's sign-out. */
+ * typed. The session ends from the frame's sign-out. A settings section of
+ * another kind is a page of its own, and is one link here. */
 export function AccountSettings() {
   const seller = useOutletContext<Seller>();
   const navigate = useNavigate();
@@ -23,6 +24,17 @@ export function AccountSettings() {
       <section className="flex flex-col gap-4">
         <h2 className="font-medium text-lg">Account</h2>
         <NameForm seller={seller} />
+      </section>
+
+      <section className="flex flex-col gap-4 border-t border-neutral-200 pt-4">
+        <h2 className="font-medium text-lg">
+          <Link to="/settings/form" className="underline underline-offset-4">
+            Lead form
+          </Link>
+        </h2>
+        <p className="text-neutral-600 text-sm">
+          The link your leads fill in, and whether the form is on.
+        </p>
       </section>
 
       <section className="flex flex-col gap-4 border-t border-neutral-200 pt-4">

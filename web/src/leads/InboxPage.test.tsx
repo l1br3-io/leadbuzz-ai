@@ -113,9 +113,19 @@ async function taken(answer: Response) {
   });
 }
 
+/** The page's visibility, as the browser would report it. jsdom's is its
+ * own, so the test sets it by hand; `afterEach` takes that away. */
+function setVisibility(state: DocumentVisibilityState) {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => state,
+  });
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  Reflect.deleteProperty(document, "visibilityState");
 });
 
 describe("the inbox", () => {
@@ -140,16 +150,40 @@ describe("the inbox", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("says there are no leads yet when the inbox is empty", async () => {
+  it("says there are no leads yet when the inbox is empty, and offers the lead form", async () => {
     show({ "/api/leads": () => ok(page([])) });
 
     expect(
       await screen.findByRole("heading", { name: "No leads yet" }),
     ).toBeTruthy();
+    const offer = screen.getByText(/Leads are listed here as they come in\./);
+    expect(offer.textContent).toBe(
+      "Leads are listed here as they come in. Share your lead form to get your first.",
+    );
     expect(
-      screen.getByText("Leads are listed here as they come in."),
-    ).toBeTruthy();
+      within(offer)
+        .getByRole("link", { name: "Share your lead form" })
+        .getAttribute("href"),
+    ).toBe("/settings/form");
     expect(screen.queryAllByRole("listitem")).toHaveLength(0);
+  });
+
+  it("asks for its list again when the page becomes visible", async () => {
+    const fetchMock = show({ "/api/leads": () => ok(page([lead("a")])) });
+    await screen.findByRole("link", { name: /^Lead a/ });
+
+    // Hidden, nothing is asked: nobody is looking at the page.
+    setVisibility("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(asked(fetchMock)).toEqual(["/api/leads"]);
+
+    setVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+
+    await waitFor(() =>
+      expect(asked(fetchMock)).toEqual(["/api/leads", "/api/leads"]),
+    );
+    expect(await screen.findByRole("link", { name: /^Lead a/ })).toBeTruthy();
   });
 
   it("asks for the status of the chip tapped, and every chip keeps its count", async () => {
