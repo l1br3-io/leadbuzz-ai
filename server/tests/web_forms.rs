@@ -714,6 +714,20 @@ async fn a_submit_to_an_unknown_slug_or_an_off_form_answers_the_same_404_and_wri
         (how_many_leads(&pool).await, how_many_arrivals(&pool).await),
         (0, 0)
     );
+
+    // Switched on again, the submit is back, as the page's read is.
+    assert_eq!(
+        answered(&pool, switch(Some(&cookie), r#"{"enabled":true}"#))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        answered(&pool, submit(&slug, &submission.to_string()))
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
 }
 
 #[sqlx::test]
