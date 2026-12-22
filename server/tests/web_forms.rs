@@ -433,7 +433,7 @@ async fn submit_as(pool: &PgPool, slug: &str, submission: &Value) -> Response {
 
 /// An open form, and its slug.
 async fn an_open_form(pool: &PgPool) -> String {
-    let (cookie, _) = signed_in(&pool, "ada@example.com").await;
+    let (cookie, _) = signed_in(pool, "ada@example.com").await;
     the_slug(pool, &cookie).await
 }
 
