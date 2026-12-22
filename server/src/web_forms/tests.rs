@@ -5,7 +5,7 @@ use ts_rs::{Config, TS};
 use crate::health::types_export_dir;
 use crate::identity::{Seller, seller};
 use crate::web_forms::form::{FormSettings, FormSwitch, a_slug, get_or_create, set_enabled};
-use crate::web_forms::submit::FormPage;
+use crate::web_forms::submit::{FormPage, Submission};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -191,6 +191,7 @@ fn exported_types() -> Vec<Exported> {
         ("FormPage", FormPage::export),
         ("FormSettings", FormSettings::export),
         ("FormSwitch", FormSwitch::export),
+        ("Submission", Submission::export),
     ]
 }
 

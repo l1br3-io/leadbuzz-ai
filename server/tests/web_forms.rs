@@ -4,7 +4,7 @@
 mod common;
 
 use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode, header};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::Response;
 use common::{OWN_ORIGIN, signed_in, state};
 use leadbuzz::error::REQUEST_ID_HEADER;
@@ -341,4 +341,345 @@ async fn an_unknown_slug_and_an_off_form_answer_the_same_404_and_write_nothing(p
         "no form was made by a public read"
     );
     assert_eq!(count(&pool, "SELECT count(*) FROM leads").await, 0);
+}
+
+// The submit.
+
+const BAD_SUBMISSION: &str =
+    "send a JSON body with name, phone, message, submission_id, and company";
+const BAD_PHONE: &str = "Include the country code, for example +65 9123 4567";
+const BAD_NAME: &str = "a name has 1 to 100 characters";
+const BAD_MESSAGE: &str = "a message has at most 2000 characters";
+
+/// `POST /api/public/forms/<slug>/leads` with `body`, as the page sends one:
+/// from our own origin and signed out, under a request id the test chose, so
+/// that the answers to several submissions compare whole.
+fn submit(slug: &str, body: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(format!("/api/public/forms/{slug}/leads"))
+        .header(header::ORIGIN, OWN_ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(REQUEST_ID_HEADER, "the-submit")
+        .body(Body::from(body.to_owned()))
+        .expect("build request")
+}
+
+/// A submission as a person makes one on the page, under the page view's id.
+fn a_submission(submission_id: Uuid) -> Value {
+    json!({
+        "name": "Grace Hopper",
+        "phone": "+65 9123 4567",
+        "message": "Is the two-room unit still available?",
+        "submission_id": submission_id,
+        "company": "",
+    })
+}
+
+async fn submit_as(pool: &PgPool, slug: &str, submission: &Value) -> Response {
+    answered(pool, submit(slug, &submission.to_string())).await
+}
+
+/// An open form, and its slug.
+async fn an_open_form(pool: &PgPool) -> String {
+    let (cookie, _) = signed_in(&pool, "ada@example.com").await;
+    the_slug(pool, &cookie).await
+}
+
+async fn how_many_leads(pool: &PgPool) -> i64 {
+    count(pool, "SELECT count(*) FROM leads").await
+}
+
+async fn how_many_arrivals(pool: &PgPool) -> i64 {
+    count(
+        pool,
+        "SELECT count(*) FROM jobs WHERE kind = 'leads.arrived'",
+    )
+    .await
+}
+
+/// An answer as a test can hold and compare: its status, its headers, and
+/// its body. Sent under one request id, two answers then differ in nothing.
+async fn held(response: Response) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    (status, headers, body.to_vec())
+}
+
+#[sqlx::test]
+async fn a_valid_submission_answers_202_and_leaves_one_lead_and_one_arrival(pool: PgPool) {
+    let (cookie, ada) = signed_in(&pool, "ada@example.com").await;
+    let slug = the_slug(&pool, &cookie).await;
+    let mut submission = a_submission(Uuid::now_v7());
+    submission["name"] = json!("  Grace Hopper  ");
+
+    let response = submit_as(&pool, &slug, &submission).await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body")
+            .len(),
+        0,
+        "202 carries nothing: which of the intake's results it was"
+    );
+    let (lead_id, seller_id, name, phone, message, source, campaign, external_id): (
+        Uuid,
+        Uuid,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT id, seller_id, name, phone, message, source, campaign, external_id FROM leads",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the one lead is read");
+    assert_eq!(seller_id, ada.id);
+    assert_eq!(name, "Grace Hopper", "a name is stored trimmed");
+    assert_eq!(
+        phone, "+6591234567",
+        "as the person typed it, with the spaces out"
+    );
+    assert_eq!(message, "Is the two-room unit still available?");
+    assert_eq!(source, "web_form");
+    assert_eq!(campaign, None, "the form carries no campaign");
+    assert_eq!(
+        external_id,
+        submission["submission_id"].as_str().expect("an id"),
+        "the page view's id is the lead's external id"
+    );
+
+    let (kind, payload): (String, Value) = sqlx::query_as("SELECT kind, payload FROM jobs")
+        .fetch_one(&pool)
+        .await
+        .expect("the one job is read");
+    assert_eq!(kind, "leads.arrived");
+    assert_eq!(payload, json!({ "lead_id": lead_id, "seller_id": ada.id }));
+    assert_eq!(how_many_leads(&pool).await, 1);
+    assert_eq!(how_many_arrivals(&pool).await, 1);
+}
+
+#[sqlx::test]
+async fn the_same_submission_sent_twice_answers_202_twice_and_leaves_one_lead_and_one_arrival(
+    pool: PgPool,
+) {
+    let slug = an_open_form(&pool).await;
+    let submission = a_submission(Uuid::now_v7());
+
+    let first = held(submit_as(&pool, &slug, &submission).await).await;
+    let second = held(submit_as(&pool, &slug, &submission).await).await;
+
+    assert_eq!(first.0, StatusCode::ACCEPTED);
+    assert_eq!(
+        second, first,
+        "a double tap cannot be told from the first tap"
+    );
+    assert_eq!(how_many_leads(&pool).await, 1);
+    assert_eq!(how_many_arrivals(&pool).await, 1, "one event");
+}
+
+#[sqlx::test]
+async fn the_intakes_three_results_answer_the_same_202(pool: PgPool) {
+    let slug = an_open_form(&pool).await;
+    let first = a_submission(Uuid::now_v7());
+    let mut again = a_submission(Uuid::now_v7());
+    again["message"] = json!("Still interested. Please call me.");
+
+    let created = held(submit_as(&pool, &slug, &first).await).await;
+    let delivered_twice = held(submit_as(&pool, &slug, &first).await).await;
+    let still_open = held(submit_as(&pool, &slug, &again).await).await;
+
+    assert_eq!(created.0, StatusCode::ACCEPTED);
+    assert_eq!(
+        delivered_twice, created,
+        "a repeat of a submission answers like the first"
+    );
+    assert_eq!(
+        still_open, created,
+        "a person whose card is open answers like a new one"
+    );
+    assert_eq!(how_many_leads(&pool).await, 1, "one card");
+    assert_eq!(how_many_arrivals(&pool).await, 1, "and one event");
+
+    let notes: Vec<(String, String)> =
+        sqlx::query_as("SELECT author, body FROM lead_notes ORDER BY created_at")
+            .fetch_all(&pool)
+            .await
+            .expect("the notes are read");
+    assert_eq!(
+        notes,
+        [(
+            "system".to_owned(),
+            "Still interested. Please call me.".to_owned()
+        )],
+        "what the person sent this time is on the card's timeline"
+    );
+}
+
+#[sqlx::test]
+async fn a_filled_honeypot_answers_202_like_a_success_and_leaves_nothing(pool: PgPool) {
+    let slug = an_open_form(&pool).await;
+    let mut filled = a_submission(Uuid::now_v7());
+    filled["company"] = json!("Acme Pty Ltd");
+
+    let dropped = held(submit_as(&pool, &slug, &filled).await).await;
+    let success = held(submit_as(&pool, &slug, &a_submission(Uuid::now_v7())).await).await;
+
+    assert_eq!(success.0, StatusCode::ACCEPTED);
+    assert_eq!(dropped, success, "a bot cannot tell its fill was noticed");
+    let (leads, arrivals) = (how_many_leads(&pool).await, how_many_arrivals(&pool).await);
+    assert_eq!(
+        (leads, arrivals),
+        (1, 1),
+        "the one lead and the one arrival are the success's, none the honeypot's"
+    );
+}
+
+#[sqlx::test]
+async fn a_bad_field_answers_422_naming_it_and_nothing_is_written(pool: PgPool) {
+    let slug = an_open_form(&pool).await;
+
+    for phone in [
+        "9123 4567",
+        "(65) 9123 4567",
+        "+65 9123 ABCD",
+        "+1234567890123456",
+    ] {
+        let mut submission = a_submission(Uuid::now_v7());
+        submission["phone"] = json!(phone);
+        let response = submit_as(&pool, &slug, &submission).await;
+
+        expect_422(response, BAD_PHONE, phone).await;
+    }
+    for name in ["", "   ", "G".repeat(101).as_str()] {
+        let mut submission = a_submission(Uuid::now_v7());
+        submission["name"] = json!(name);
+        let response = submit_as(&pool, &slug, &submission).await;
+
+        expect_422(response, BAD_NAME, name).await;
+    }
+    let mut long = a_submission(Uuid::now_v7());
+    long["message"] = json!("m".repeat(2001));
+    let response = submit_as(&pool, &slug, &long).await;
+
+    expect_422(response, BAD_MESSAGE, "a message of 2001 characters").await;
+    let mut longest = a_submission(Uuid::now_v7());
+    longest["message"] = json!("m".repeat(2000));
+    assert_eq!(
+        submit_as(&pool, &slug, &longest).await.status(),
+        StatusCode::ACCEPTED,
+        "2000 is still within it"
+    );
+    assert_eq!(
+        (how_many_leads(&pool).await, how_many_arrivals(&pool).await),
+        (1, 1),
+        "nothing was written for a refused submission"
+    );
+}
+
+#[sqlx::test]
+async fn a_submit_without_our_origin_answers_403_and_one_with_it_passes(pool: PgPool) {
+    let slug = an_open_form(&pool).await;
+    let body = a_submission(Uuid::now_v7()).to_string();
+
+    for origin in [None, Some("https://another.example")] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/public/forms/{slug}/leads"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        let response = answered(
+            &pool,
+            request
+                .body(Body::from(body.clone()))
+                .expect("build request"),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origin:?}");
+        assert_eq!(read_json(response).await["error"]["code"], "forbidden");
+    }
+    assert_eq!(
+        (how_many_leads(&pool).await, how_many_arrivals(&pool).await),
+        (0, 0),
+        "a refused request reaches nothing"
+    );
+
+    assert_eq!(
+        answered(&pool, submit(&slug, &body)).await.status(),
+        StatusCode::ACCEPTED,
+        "the page's own origin passes, with no exemption"
+    );
+    assert_eq!(how_many_leads(&pool).await, 1);
+}
+
+#[sqlx::test]
+async fn a_submit_to_an_unknown_slug_or_an_off_form_answers_the_same_404_and_writes_nothing(
+    pool: PgPool,
+) {
+    let (cookie, _) = signed_in(&pool, "ada@example.com").await;
+    let slug = the_slug(&pool, &cookie).await;
+    let submission = a_submission(Uuid::now_v7());
+
+    let unknown = submit_as(&pool, "no-such-form", &submission).await;
+    assert_eq!(
+        answered(&pool, switch(Some(&cookie), r#"{"enabled":false}"#))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let off = submit_as(&pool, &slug, &submission).await;
+
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(off.status(), StatusCode::NOT_FOUND);
+    assert_eq!(unknown.headers(), off.headers());
+    let unknown = read_json(unknown).await;
+    assert_eq!(
+        unknown,
+        json!({
+            "error": {
+                "code": "not_found",
+                "message": "not found",
+                "request_id": "the-submit",
+            }
+        })
+    );
+    assert_eq!(
+        unknown,
+        read_json(off).await,
+        "an off form cannot be told from one that is not"
+    );
+    assert_eq!(
+        (how_many_leads(&pool).await, how_many_arrivals(&pool).await),
+        (0, 0)
+    );
+}
+
+#[sqlx::test]
+async fn a_body_that_is_not_a_submission_answers_422_and_nothing_is_written(pool: PgPool) {
+    let slug = an_open_form(&pool).await;
+
+    for body in [
+        "not json",
+        "{}",
+        r#"{"name":"Grace Hopper","phone":"+6591234567","message":"","submission_id":"not a uuid","company":""}"#,
+    ] {
+        let response = answered(&pool, submit(&slug, body)).await;
+
+        expect_422(response, BAD_SUBMISSION, body).await;
+    }
+    assert_eq!(
+        (how_many_leads(&pool).await, how_many_arrivals(&pool).await),
+        (0, 0)
+    );
 }
