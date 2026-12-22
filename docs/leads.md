@@ -12,7 +12,9 @@ The inbox lists the seller's leads, newest first, 50 to a page, with "Load more"
 - the phone number;
 - where the lead is, as a status tag, and where it came from: "Web form" or "Meta lead ad", with a campaign tag when the source gave one.
 
-Tapping a card opens it. An inbox with no lead says "No leads yet".
+Tapping a card opens it. An inbox with no lead says "No leads yet", with "Share your lead form" as the way to the [lead form](lead-form.md)'s page.
+
+The inbox does not change while it is in front of the seller. It reads its list again whenever its page comes back into view, so a card that came in while the seller was away is there.
 
 ## The chips and their counts
 
@@ -77,4 +79,4 @@ A source can deliver the same submission twice. That makes one lead, not two.
 
 With the setup in [Getting started](getting-started.md) done, run `just dev` and sign in as [Sign-in](sign-in.md) describes. The home page is then the inbox.
 
-No source ships yet, so a fresh checkout has no lead, and its inbox says "No leads yet". `just e2e` puts leads on the scratch database it runs on, to exercise the inbox and a card, and drops the database afterwards.
+A fresh checkout has no lead, and its inbox says "No leads yet". The first lead comes in through the [lead form](lead-form.md). `just e2e` makes leads both ways, on the scratch database it runs on: seeded ones, to exercise the inbox and a card, and one sent through the lead form. It drops the database afterwards.
