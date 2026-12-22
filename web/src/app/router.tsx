@@ -6,6 +6,7 @@ import { LeadCardPage } from "../leads/LeadCardPage";
 import { HomeView } from "./Home";
 import { RequireSeller } from "./RequireSeller";
 import { FormSettingsPage } from "../web-forms/FormSettingsPage";
+import { PublicFormPage } from "../web-forms/PublicFormPage";
 
 export function NotFoundView() {
   return (
@@ -22,7 +23,7 @@ export function NotFoundView() {
   );
 }
 
-/** `/` and `/sign-in` are anyone's; every other page hangs from
+/** `/`, `/sign-in`, and `/f/:slug` are anyone's; every other page hangs from
  * `RequireSeller`. */
 export function createAppRouter() {
   return createBrowserRouter([
@@ -33,6 +34,10 @@ export function createAppRouter() {
     {
       path: "/sign-in",
       element: <SignInPage />,
+    },
+    {
+      path: "/f/:slug",
+      element: <PublicFormPage />,
     },
     {
       path: "/settings",
