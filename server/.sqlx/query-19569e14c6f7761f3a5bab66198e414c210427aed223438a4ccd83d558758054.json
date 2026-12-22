@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT sellers.name FROM lead_forms\n         JOIN sellers ON sellers.id = lead_forms.seller_id\n         WHERE lead_forms.slug = $1 AND lead_forms.enabled",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sellers",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "19569e14c6f7761f3a5bab66198e414c210427aed223438a4ccd83d558758054"
+}

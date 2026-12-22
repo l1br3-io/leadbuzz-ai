@@ -7,11 +7,15 @@ use axum::routing::get;
 use crate::AppState;
 
 mod form;
+mod submit;
 
 /// The module's routes, as the `/api` router mounts them: `/form`, the
-/// signed-in seller's form, read and switched on or off.
+/// signed-in seller's form, read and switched on or off; and the public form
+/// page's read, which anyone may ask.
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/form", get(form::settings).patch(form::switch))
+    Router::new()
+        .route("/form", get(form::settings).patch(form::switch))
+        .route("/public/forms/{slug}", get(submit::page))
 }
 
 #[cfg(test)]
