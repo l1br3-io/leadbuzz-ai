@@ -49,3 +49,7 @@ just check
 - [Leads](docs/leads.md): the inbox with its chips, counts, and search; the card with its five statuses, notes, and timeline; and where a lead's fields come from.
 - [Lead form](docs/lead-form.md): the public page a lead fills in: where to find its link, how to share it, how to switch the form off, what the lead sees, and why a phone number needs a country code.
 - [Deploying](docs/deploy.md): provisioning the server, deploying, the server report, rolling back, backups, and the restore runbook.
+
+## License
+
+[MIT](LICENSE)
